@@ -127,15 +127,17 @@ def test_failed_replan_success_cycle():
                     mock_llm.invoke.return_value = mock_synthesis_response
                     mock_get_llm.return_value = mock_llm
                     
-                    with patch('src.agents.plan_execute.nodes._detect_new_information', return_value=(False, "No new info")):
-                        graph = build_graph().compile()
-                        initial_state: State = {
-                            "input": "test goal",
-                            "plan": None
-                        }
-                        
-                        config = {"configurable": {"thread_id": "test-thread"}}
-                        result = graph.invoke(initial_state, config)
+                    with patch('src.agents.plan_execute.nodes.get_cheap_llm') as mock_get_cheap_llm:
+                        mock_get_cheap_llm.side_effect = RuntimeError("offline test")
+                        with patch('src.agents.plan_execute.nodes._detect_new_information', return_value=(False, "No new info")):
+                            graph = build_graph().compile()
+                            initial_state: State = {
+                                "input": "test goal",
+                                "plan": None
+                            }
+
+                            config = {"configurable": {"thread_id": "test-thread"}}
+                            result = graph.invoke(initial_state, config)
                     
                     # Verify exactly one replan occurred
                     assert breakdown_call_count[0] == 2, f"Expected 2 breakdown_task calls (initial + 1 replan), got {breakdown_call_count[0]}"

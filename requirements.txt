@@ -15,7 +15,7 @@ langchain-openai>=0.2.0
 langchain-groq>=0.1.0
 typing-extensions>=4.0.0
 langgraph-checkpoint-sqlite>=2.0.0
-pyobjc-framework-ApplicationServices
-pyobjc-framework-Quartz
-pyobjc-framework-Cocoa
+pyobjc-framework-ApplicationServices; sys_platform == "darwin"
+pyobjc-framework-Quartz; sys_platform == "darwin"
+pyobjc-framework-Cocoa; sys_platform == "darwin"
 Pillow>=10.0.0
