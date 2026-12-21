@@ -1,0 +1,368 @@
+"""Brain: orchestrates the desktop-agent core loop.
+
+capture → ax_tree → planner → parse → safety → precondition → execute →
+conditional decider → repeat. See MEGAPLAN.md "Core loop" for semantics.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import time
+from typing import Any
+
+from . import ax_tree, capture, decide, input_monitor, planner, safety
+from .decide import Question
+from .input_monitor import InputMonitor
+from .planner import PlannerExhausted
+from .safety import Command, Risk
+
+MAX_HISTORY = 15
+MAX_ACTIONS_PER_BATCH = 5
+DONE_THRESHOLD = 0.7
+ANOMALY_THRESHOLD = 0.6
+MAX_CONSECUTIVE_FAILED = 3
+
+
+def _log(msg: str) -> None:
+    print(f"[brain] {msg}", file=sys.stderr)
+
+
+def _hist(history: list[str], entry: str) -> None:
+    history.append(entry[:300])
+    if len(history) > MAX_HISTORY:
+        del history[:-MAX_HISTORY]
+
+
+def _load_act() -> Any:
+    """Lazy import of act.py — it may not exist yet or may fail to import."""
+    try:
+        from . import act
+        return act
+    except Exception as e:  # noqa: BLE001 — any import failure = unavailable
+        _log(f"act.py unavailable ({type(e).__name__}: {e})")
+        return None
+
+
+def _wait_for_user(monitor: InputMonitor) -> None:
+    """Block while the user is active; never counts as a step."""
+    if not monitor.user_active:
+        return
+    _log("user input detected — pausing until idle")
+    while monitor.user_active:
+        monitor.wait_if_paused(0.5)
+    _log("user idle — resuming")
+
+
+def _parse_batch(raw: str) -> tuple[str, list[Command]]:
+    """Split planner text into expected_outcome + ordered commands."""
+    expected = ""
+    cmds: list[Command] = []
+    for line in raw.splitlines():
+        cmd = safety.parse_command(line)
+        if cmd is None:
+            continue
+        if cmd.name == "expected":
+            expected = cmd.args[0] if cmd.args else ""
+            continue
+        cmds.append(cmd)
+    return expected, cmds
+
+
+def _decider_questions() -> list[Question]:
+    return [
+        Question("done", "noul",
+                 "Did the batch achieve the expected outcome?"),
+        Question("anomaly", "noul",
+                 "Did something unexpected appear (dialog, login wall, error)?"),
+        Question("needs_user", "choice",
+                 "Does the agent need the user?",
+                 options=["none", "approval", "login/captcha", "stuck"]),
+    ]
+
+
+def _ask_human(prompt: str) -> str:
+    try:
+        print(f"\n[brain] {prompt}", file=sys.stderr)
+        return input("you: ")
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return ""
+
+
+def run_task(goal: str, *, dry_run: bool = False,
+             max_steps: int = 25, work_dir: str | None = None) -> dict:
+    """Run the agent loop. Returns a status dict; never raises."""
+    work_dir = work_dir or tempfile.mkdtemp(prefix="desktop-agent-")
+    history: list[str] = []
+    steps = 0
+    status: str | None = None
+    consecutive_failed = 0
+
+    monitor = InputMonitor()
+    monitor.start()
+    # The CGEventTap is created on the monitor thread — wait briefly for it
+    # before deciding availability, otherwise we warn on a startup race.
+    for _ in range(20):
+        if monitor.available:
+            break
+        time.sleep(0.05)
+    act = _load_act()
+    if act is not None:
+        hook = getattr(act, "set_synthetic_hook", None)
+        if callable(hook):
+            try:
+                hook(monitor.note_synthetic)
+            except Exception as e:  # noqa: BLE001
+                _log(f"set_synthetic_hook failed: {e}")
+    if not monitor.available:
+        _log("input monitor unavailable (no Accessibility permission?) — "
+             "pause-on-input disabled")
+
+    try:
+        if act is None and not dry_run:
+            _hist(history, "act.py unavailable — cannot execute commands")
+            return {"status": "aborted", "steps": steps, "history": history}
+
+        while steps < max_steps and status is None:
+            # -- pause-on-input gate (not counted as a step) ---------------
+            monitor.wait_if_paused(0.2)
+            _wait_for_user(monitor)
+            if monitor.user_active:
+                continue
+
+            steps += 1
+            step = steps
+
+            # -- capture + AX snapshot ------------------------------------
+            try:
+                frame = capture.capture_frame(work_dir)
+            except Exception as e:  # noqa: BLE001
+                _hist(history, f"step{step} capture failed: {e}")
+                consecutive_failed += 1
+                if consecutive_failed > MAX_CONSECUTIVE_FAILED:
+                    status = "stuck"
+                continue
+            try:
+                tree = ax_tree.get_ax_tree()
+                ax_text = ax_tree.element_summary(tree)
+                pre_hash = ax_tree.snapshot_hash(tree)
+            except Exception as e:  # noqa: BLE001
+                tree, ax_text, pre_hash = [], "", ""
+                _hist(history, f"step{step} ax_tree failed: {e}")
+
+            # -- planner ---------------------------------------------------
+            try:
+                raw = planner.plan_next(goal, history, ax_text, frame.path, step)
+            except PlannerExhausted as e:
+                _hist(history, f"step{step} planner exhausted: {e}")
+                status = "stuck"
+                break
+            except Exception as e:  # noqa: BLE001
+                _hist(history, f"step{step} planner error: {type(e).__name__}: {e}")
+                consecutive_failed += 1
+                if consecutive_failed > MAX_CONSECUTIVE_FAILED:
+                    status = "stuck"
+                continue
+
+            expected_outcome, cmds = _parse_batch(raw)
+            if expected_outcome:
+                _hist(history, f"step{step} EXPECTED: {expected_outcome}")
+                _log(f"step {step} expected: {expected_outcome}")
+
+            # -- execute batch ---------------------------------------------
+            done_emitted = False
+            ask_emitted = False
+            click_executed = False
+            batch_failed = False
+            executed: list[str] = []
+            action_count = 0
+            i = 0
+            while i < len(cmds):
+                cmd = cmds[i]
+                i += 1
+
+                if cmd.name == "done":
+                    done_emitted = True
+                    _hist(history, f"step{step} done")
+                    _log(f"step {step} planner emitted done")
+                    break
+                if cmd.name == "done_batch":
+                    _hist(history, f"step{step} done_batch")
+                    break
+                if cmd.name == "ask_user":
+                    ask_emitted = True
+                    q = cmd.args[0] if cmd.args else ""
+                    if dry_run:
+                        _hist(history, f"step{step} [dry-run] would ask user: {q}")
+                    else:
+                        ans = _ask_human(f"agent asks: {q}")
+                        _hist(history,
+                              f"step{step} ask_user → user said: {ans[:200]}")
+                    break  # replan with the answer / fresh screen
+
+                # action command
+                if action_count >= MAX_ACTIONS_PER_BATCH:
+                    _hist(history, f"step{step} batch cap ({MAX_ACTIONS_PER_BATCH})")
+                    break
+
+                monitor.wait_if_paused(0.2)
+
+                # precondition recheck against CURRENT AX state — the tree
+                # captured at step start may be stale after prior actions.
+                fresh_tree = tree
+                if act is not None:
+                    try:
+                        fresh_tree = ax_tree.get_ax_tree()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        pre_ok, pre_msg = act.precondition_ok(cmd, fresh_tree)
+                    except Exception as e:  # noqa: BLE001
+                        pre_ok, pre_msg = False, f"precondition error: {e}"
+                    if not pre_ok:
+                        _hist(history, f"step{step} {cmd.raw} → "
+                                      f"precondition failed: {pre_msg}")
+                        _log(f"step {step} precondition failed: {pre_msg}")
+                        batch_failed = True
+                        break  # abort batch → next planner call
+
+                risk = safety.classify(cmd, fresh_tree if act is not None else tree)
+                if risk is Risk.BLOCKED:
+                    _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
+                    _log(f"step {step} blocked: {cmd.raw}")
+                    continue  # never executes
+                if risk is Risk.NEEDS_APPROVAL:
+                    if dry_run:
+                        _hist(history, f"step{step} {cmd.raw} → "
+                                      "would need approval (dry-run)")
+                        continue
+                    if not safety.approval_prompt(cmd):
+                        _hist(history, f"step{step} {cmd.raw} → approval denied")
+                        continue
+
+                # Only commands that will actually run consume batch slots —
+                # BLOCKED/denied commands are skipped above without counting.
+                action_count += 1
+
+                if dry_run:
+                    _hist(history, f"step{step} [dry-run] would execute: {cmd.raw}")
+                    _log(f"step {step} [dry-run] would execute: {cmd.raw}")
+                    executed.append(cmd.raw)
+                    if safety.is_layout_changing(cmd):
+                        break
+                    continue
+
+                try:
+                    ok, obs = act.execute(cmd, fresh_tree)
+                except Exception as e:  # noqa: BLE001
+                    ok, obs = False, f"executor error: {e}"
+                obs = (obs or "")[:200]
+                _hist(history, f"step{step} {cmd.name} "
+                              f"{' '.join(cmd.args)} → {'ok' if ok else 'fail'}: {obs}")
+                _log(f"step {step} {cmd.name} → {'ok' if ok else 'fail'}: {obs[:80]}")
+                executed.append(cmd.raw)
+                if cmd.name in ("click_el", "click_xy"):
+                    click_executed = True
+                if not ok:
+                    batch_failed = True
+                    break  # batch incomplete → planner replans
+                if safety.is_layout_changing(cmd):
+                    break  # batch ends after a layout-changing action
+
+            if not executed and not done_emitted and not ask_emitted:
+                batch_failed = True
+
+            # -- anomaly: click executed but screen didn't change ----------
+            anomaly = False
+            if click_executed and not dry_run:
+                try:
+                    post = capture.capture_frame(work_dir)
+                    anomaly = not capture.frames_differ(frame, post)
+                except Exception:  # noqa: BLE001
+                    anomaly = False
+                if anomaly:
+                    _hist(history, f"step{step} anomaly: screen unchanged after click")
+                    _log(f"step {step} anomaly: frame unchanged after click")
+
+            # -- conditional decider ---------------------------------------
+            if done_emitted or anomaly or ask_emitted:
+                try:
+                    post_tree = ax_tree.get_ax_tree()
+                    post_hash = ax_tree.snapshot_hash(post_tree)
+                except Exception:  # noqa: BLE001
+                    post_tree, post_hash = [], ""
+                state = {
+                    "goal": goal,
+                    "expected_outcome": expected_outcome,
+                    "commands_executed": executed[-10:],
+                    "ax_diff": ("unchanged" if post_hash == pre_hash else "changed"),
+                    "ax_elements": len(post_tree),
+                    "history_tail": history[-5:],
+                }
+                try:
+                    answers = decide.decide(state, _decider_questions())
+                except Exception as e:  # noqa: BLE001
+                    answers = {}
+                    _hist(history, f"step{step} decider error: {e}")
+
+                done_ans = answers.get("done")
+                done_prob = getattr(done_ans, "probability", None) or 0.0
+                needs_ans = answers.get("needs_user")
+                needs_choice = getattr(needs_ans, "choice", None)
+                anom_ans = answers.get("anomaly")
+                anom_prob = getattr(anom_ans, "probability", None) or 0.0
+
+                if done_prob > DONE_THRESHOLD:
+                    _hist(history, f"step{step} decider confirmed done "
+                                  f"(p={done_prob:.2f})")
+                    status = "done"
+                    break
+
+                if needs_choice and needs_choice != "none":
+                    _log(f"step {step} decider needs_user={needs_choice}")
+                    if dry_run:
+                        _hist(history, f"step{step} [dry-run] decider would "
+                                      f"need user ({needs_choice})")
+                    else:
+                        ans = _ask_human(
+                            f"decider says the agent needs you "
+                            f"({needs_choice}). Context: goal={goal!r} "
+                            f"expected={expected_outcome!r}. Respond:")
+                        _hist(history, f"step{step} needs_user={needs_choice} "
+                                      f"→ user said: {ans[:200]}")
+                        if needs_choice == "approval":
+                            pass  # user answered inline → keep going
+                        else:
+                            status = "needs_user"
+                            break
+
+                if anom_prob > ANOMALY_THRESHOLD:
+                    _hist(history, f"step{step} decider flagged anomaly "
+                                  f"(p={anom_prob:.2f}) — replanning")
+                    batch_failed = True
+
+            # -- consecutive-failure safety cap -----------------------------
+            if batch_failed:
+                consecutive_failed += 1
+            else:
+                consecutive_failed = 0
+            if consecutive_failed > MAX_CONSECUTIVE_FAILED:
+                _hist(history, f"step{step} too many consecutive failed "
+                              "batches — giving up")
+                status = "stuck"
+                break
+
+        if status is None:
+            status = "stuck"
+            _hist(history, f"max_steps ({max_steps}) reached")
+
+        return {"status": status, "steps": steps, "history": history}
+    except Exception as e:  # noqa: BLE001 — never crash the caller
+        _hist(history, f"fatal: {type(e).__name__}: {e}")
+        return {"status": "aborted", "steps": steps, "history": history}
+    finally:
+        try:
+            monitor.stop()
+        except Exception:  # noqa: BLE001
+            pass
