@@ -217,6 +217,8 @@ def test_set_frame_source(tmp_path):
 
 # --------------------------------------------------------------------- e2e
 
+@pytest.mark.skipif(sys.platform != "darwin",
+                    reason="desktop agent requires macOS frameworks")
 def test_run_task_fake_e2e(tmp_path, monkeypatch):
     """Full loop with replay frames + fake planner/decider → status=done.
     Planner emits only `wait` (sleeps, no UI events) + `done`."""

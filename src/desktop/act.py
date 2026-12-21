@@ -73,6 +73,32 @@ def _post(event: Any) -> None:
     _note_synthetic()
 
 
+def _frontmost_pid() -> int | None:
+    try:
+        from Cocoa import NSWorkspace
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        return app.processIdentifier() if app else None
+    except Exception:
+        return None
+
+
+def _post_key(event: Any) -> None:
+    """Unmodified keyboard events → PostToPid(frontmost app).
+
+    Observed live: keyboard events posted to kCGHIDEventTap silently vanish
+    when the target app's key window doesn't match AX focus (TextEdit showed
+    a focused AXTextArea yet 'b' never landed), while CGEventPostToPid
+    delivers reliably. Modified combos (cmd+space etc.) must stay on the
+    HID tap — system shortcuts are intercepted before app delivery."""
+    q = _q()
+    pid = _frontmost_pid()
+    if pid:
+        q.CGEventPostToPid(pid, event)
+    else:
+        q.CGEventPost(q.kCGHIDEventTap, event)
+    _note_synthetic()
+
+
 # -- click helpers -----------------------------------------------------------
 
 def _click_at(x: float, y: float, *, button: int | None = None,
@@ -187,12 +213,13 @@ def _press_key(name: str, flags: int) -> bool:
     if flags:
         q.CGEventSetFlags(down, flags)
         q.CGEventSetFlags(up, flags)
+    post = _post if flags else _post_key
     try:
-        _post(down)
+        post(down)
     except Exception:
         pass  # still attempt keyup — a stuck modifier is worse than a miss
     try:
-        _post(up)
+        post(up)
     except Exception:
         pass
     return True
@@ -228,11 +255,11 @@ def _type_text(text: str) -> tuple[bool, str]:
         q.CGEventKeyboardSetUnicodeString(down, n, ch)
         q.CGEventKeyboardSetUnicodeString(up, n, ch)
         try:
-            _post(down)
+            _post_key(down)
         except Exception:
             pass
         try:
-            _post(up)
+            _post_key(up)
         except Exception:
             pass
         time.sleep(0.01)
@@ -251,9 +278,21 @@ def _coords_sane(x: float, y: float) -> bool:
 
 
 def _open_app(name: str) -> tuple[bool, str]:
-    """Launch or focus an app by name via NSWorkspace; activate it."""
+    """Launch or focus an app by name via NSWorkspace; activate it.
+
+    Re-opening the already-frontmost app is a semantic no-op: fail fast so
+    the planner replans instead of spamming `open` (observed live: 7
+    consecutive `open "TextEdit"` steps)."""
     import subprocess
-    url = name if name.endswith(".app") else f"{name}.app"
+    try:
+        from . import ax_tree
+        front = (ax_tree.get_focused_app() or "").lower().replace(" ", "")
+        want = name.lower().removesuffix(".app").replace(" ", "")
+        if front and (front == want or want in front or front in want):
+            return False, (f'open "{name}" — already frontmost, '
+                           "nothing to do")
+    except Exception:  # noqa: BLE001 — frontmost check is best-effort
+        pass
     proc = subprocess.run(
         ["open", "-a", name], capture_output=True, text=True, timeout=10)
     if proc.returncode != 0:

@@ -17,7 +17,6 @@ from ApplicationServices import (
     kAXValueCGSizeType,
 )
 from Cocoa import NSWorkspace
-from Quartz import CGPointMake, CGSizeMake
 
 INTERACTIVE_ROLES = {
     "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField",
@@ -60,30 +59,46 @@ def _ax_str(element, attr: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _as_list(value) -> list:
+    """AX array attributes arrive as Objective-C NSArray, which is NOT a
+    list/tuple instance — normalize or every tree walk silently returns []."""
+    if value is None or isinstance(value, (str, bytes)):
+        return []
+    try:
+        return list(value)
+    except TypeError:
+        return []
+
+
 def _geometry(element) -> tuple[float, float, float, float]:
     pos, _ = _ax(element, "AXPosition")
     size, _ = _ax(element, "AXSize")
-    pt = CGPointMake(0, 0)
-    sz = CGSizeMake(0, 0)
+    x = y = w = h = 0.0
     if pos is not None:
         try:
-            AXValueGetValue(pos, kAXValueCGPointType, pt)
+            ok, pt = AXValueGetValue(pos, kAXValueCGPointType, None)
+            if ok:
+                x, y = float(pt.x), float(pt.y)
         except Exception:
             pass
     if size is not None:
         try:
-            AXValueGetValue(size, kAXValueCGSizeType, sz)
+            ok, sz = AXValueGetValue(size, kAXValueCGSizeType, None)
+            if ok:
+                w, h = float(sz.width), float(sz.height)
         except Exception:
             pass
-    return pt.x, pt.y, sz.width, sz.height
+    return x, y, w, h
 
 
 def _actions(element) -> list[str]:
     names, _ = _ax(element, "AXActionNames")
-    if isinstance(names, (list, tuple)):
+    names = _as_list(names)
+    if names:
         return [str(n) for n in names]
     actions, _ = _ax(element, "AXActions")
-    if isinstance(actions, (list, tuple)):
+    actions = _as_list(actions)
+    if actions:
         return [str(getattr(a, "name", a)) for a in actions]
     return []
 
@@ -115,10 +130,9 @@ def get_ax_tree(max_nodes: int = 80) -> list[AXElement]:
     if focused is not None:
         roots.append(focused)
     windows, _ = _ax(app_el, "AXWindows")
-    if isinstance(windows, (list, tuple)):
-        for w in windows:
-            if w is not None and w not in roots:
-                roots.append(w)
+    for w in _as_list(windows):
+        if w is not None and w not in roots:
+            roots.append(w)
 
     out: list[AXElement] = []
     seen: set[int] = set()
@@ -157,8 +171,7 @@ def get_ax_tree(max_nodes: int = 80) -> list[AXElement]:
         children = []
         for attr in ("AXChildren", "AXVisibleChildren"):
             kids, _ = _ax(el, attr)
-            if isinstance(kids, (list, tuple)):
-                children.extend(kids)
+            children.extend(_as_list(kids))
         if children:
             for child in children:
                 if child is not None:

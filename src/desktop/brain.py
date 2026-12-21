@@ -28,7 +28,8 @@ MAX_CONSECUTIVE_FAILED = 3
 EARLY_DONE_THRESHOLD = 0.8
 # Verbs that can repeat-pointlessly; `wait` neither repeats nor resets.
 _REPEATABLE = {"click_el", "click_xy", "double_el", "double_xy",
-               "right_el", "right_xy", "drag", "type", "key", "scroll"}
+               "right_el", "right_xy", "drag", "type", "key", "scroll",
+               "open"}
 
 
 def _log(msg: str) -> None:
@@ -75,6 +76,28 @@ def _settle(frame, work_dir: str, timeout: float = 1.5):
             return latest
         time.sleep(0.2)
     return latest
+
+
+def _type_landed(cmd: Command) -> bool | None:
+    """Post-type verification via AX: does the typed text appear in a text
+    element's value? True=confirmed, False=text fields exist but snippet
+    absent, None=inconclusive (no AX text fields / AX unavailable)."""
+    snippet = (cmd.args[0] if cmd.args else "").strip()[:20]
+    if not snippet:
+        return None
+    try:
+        tree = ax_tree.get_ax_tree()
+    except Exception:  # noqa: BLE001
+        return None
+    text_roles = {"AXTextArea", "AXTextField", "AXSearchField",
+                  "AXComboBox"}
+    saw_field = False
+    for el in tree:
+        if el.role in text_roles:
+            saw_field = True
+            if snippet.lower() in (el.title or "").lower():
+                return True
+    return False if saw_field else None
 
 
 def _cursor_pos() -> tuple[float, float] | None:
@@ -201,8 +224,10 @@ def run_task(goal: str, *, dry_run: bool = False,
                 tree = ax_tree.get_ax_tree()
                 ax_text = ax_tree.element_summary(tree)
                 pre_hash = ax_tree.snapshot_hash(tree)
+                pre_focus = ax_tree.focused_element_info()
             except Exception as e:  # noqa: BLE001
                 tree, ax_text, pre_hash = [], "", ""
+                pre_focus = None
                 _hist(history, f"step{step} ax_tree failed: {e}")
 
             # -- planner ---------------------------------------------------
@@ -349,6 +374,17 @@ def run_task(goal: str, *, dry_run: bool = False,
                 except Exception as e:  # noqa: BLE001
                     ok, obs = False, f"executor error: {e}"
                 obs = (obs or "")[:200]
+                # Post-type verification: CGEvent posting succeeding does
+                # NOT mean the text landed (focus may be elsewhere). Check
+                # the AX tree before claiming ok.
+                if ok and cmd.name == "type":
+                    time.sleep(0.15)
+                    landed = _type_landed(cmd)
+                    if landed is False:
+                        ok = False
+                        obs = ("type unverified: text not found in AX tree")
+                    elif landed is True:
+                        obs += " (verified in AX)"
                 _hist(history, f"step{step} {cmd.name} "
                               f"{' '.join(cmd.args)} → {'ok' if ok else 'fail'}: {obs}")
                 _log(f"step {step} {cmd.name} → {'ok' if ok else 'fail'}: {obs[:80]}")
@@ -372,12 +408,25 @@ def run_task(goal: str, *, dry_run: bool = False,
             anomaly = False
             moved = False
             latest_frame = frame
+            post_tree: list = []
+            post_hash = ""
             if executed and not dry_run:
                 try:
                     post = _settle(frame, work_dir)
                     latest_frame = post
                     moved = capture.frames_differ(frame, post)
-                    anomaly = click_executed and not moved
+                    # A click into a text field legitimately changes ~no
+                    # pixels — count AX tree/focus movement as a response
+                    # too, or every field-focus click looks like an anomaly.
+                    try:
+                        post_tree = ax_tree.get_ax_tree()
+                        post_hash = ax_tree.snapshot_hash(post_tree)
+                        responded = (moved or post_hash != pre_hash
+                                     or ax_tree.focused_element_info()
+                                     != pre_focus)
+                    except Exception:  # noqa: BLE001
+                        responded = moved
+                    anomaly = click_executed and not responded
                 except Exception:  # noqa: BLE001
                     anomaly = False
                 if anomaly:
@@ -386,11 +435,12 @@ def run_task(goal: str, *, dry_run: bool = False,
 
             # -- conditional decider ---------------------------------------
             if done_emitted or anomaly or ask_emitted:
-                try:
-                    post_tree = ax_tree.get_ax_tree()
-                    post_hash = ax_tree.snapshot_hash(post_tree)
-                except Exception:  # noqa: BLE001
-                    post_tree, post_hash = [], ""
+                if not post_tree and not dry_run:
+                    try:
+                        post_tree = ax_tree.get_ax_tree()
+                        post_hash = ax_tree.snapshot_hash(post_tree)
+                    except Exception:  # noqa: BLE001
+                        post_tree, post_hash = [], ""
                 state = {
                     "goal": goal,
                     "expected_outcome": expected_outcome,
