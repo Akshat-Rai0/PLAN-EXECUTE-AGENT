@@ -153,11 +153,11 @@ class ReplaySource:
         work.mkdir(parents=True, exist_ok=True)
         timestamp = time.time()
         jpeg_path = work / f"replay_{timestamp:.6f}_{uuid.uuid4().hex[:8]}.jpg"
-        _run([
-            "sips", "-Z", "1280", "-s", "format", "jpeg",
-            "-s", "formatOptions", "70", str(src), "--out", str(jpeg_path),
-        ])
-        width, height = _jpeg_dimensions(str(jpeg_path))
+        with Image.open(src) as img:
+            img = img.convert("RGB")
+            img.thumbnail((1280, 1280))
+            width, height = img.size
+            img.save(jpeg_path, "JPEG", quality=70)
         return Frame(
             path=str(jpeg_path), width=width, height=height,
             timestamp=timestamp, dhash=_dhash(str(jpeg_path)),
