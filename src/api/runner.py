@@ -55,14 +55,6 @@ def _unwrap_interrupt_payload(interrupt_data: Any) -> dict[str, Any]:
         return {"value": str(payload)}
 
 
-def _map_arm_for_eval(arm: str) -> ArmName:
-    if arm == "react":
-        return "react"
-    if arm in ("plan_execute_no_synthesis", "plan_execute"):
-        return "plan_execute"
-    return "plan_execute_synthesis"
-
-
 def _step_type_for_tool(tool_hint: str) -> str:
     hint = (tool_hint or "").lower()
     if hint in ("browser_use", "browser-use"):
@@ -334,22 +326,6 @@ def seed_from_agent_outputs(store: RunStore, repo_root: Path) -> int:
             store.update_run_status(run_id, "success", pass_fail=True, ended_at=utc_now_iso())
             imported += 1
     return imported
-
-
-class _PlanShim:
-    def __init__(self, data: dict) -> None:
-        self.goal = data.get("goal", "")
-        self.subtasks = [_StepShim(s) for s in data.get("subtasks", [])]
-
-
-class _StepShim:
-    def __init__(self, data: dict) -> None:
-        self.id = data.get("id")
-        self.task = data.get("task", "")
-        self.tool_hint = data.get("tool_hint", "")
-        self.status = data.get("status", "DONE")
-        self.result = data.get("result")
-        self.error = data.get("error")
 
 
 async def execute_run_async(
