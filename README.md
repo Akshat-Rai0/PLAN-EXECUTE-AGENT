@@ -180,6 +180,21 @@ You can also run the agent directly via CLI:
 python3 -m src.agents.plan_execute.main "your task here"
 ```
 
+### macOS Desktop Agent
+
+The desktop agent can control a named app without activating it:
+
+```bash
+python3 -m src.desktop.main --background "TextEdit" "type hello world"
+```
+
+Background mode routes input and accessibility reads to the target app, keeps
+the F13 emergency stop, and does not pause when you use other apps. System
+shortcuts such as `cmd+space` and `cmd+tab` are refused, including instant
+commands. `open` is limited to the target app. The planner still receives a
+full-screen screenshot, and mouse actions are limited to visible target-app
+windows.
+
 ## Setup
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
