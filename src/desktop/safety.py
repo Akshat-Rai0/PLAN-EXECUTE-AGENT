@@ -22,7 +22,9 @@ class Risk(Enum):
 
 
 CONTROL_COMMANDS = {"expected", "done", "done_batch", "ask_user"}
-ACTION_COMMANDS = ("click_el", "click_xy", "type", "key", "scroll", "wait")
+ACTION_COMMANDS = ("click_el", "click_xy", "double_el", "double_xy",
+                   "right_el", "right_xy", "drag", "hold", "release",
+                   "type", "key", "scroll", "wait", "open")
 
 
 def _canonical_key(combo: str) -> str:
@@ -93,10 +95,12 @@ def parse_command(line: str) -> Command | None:
         return None
 
     rest = raw[len(name):].strip()
-    if name in ("type", "click_el") or name in CONTROL_COMMANDS:
-        # type and click_el keep the full remainder as one arg (text may
-        # contain spaces; element refs are title substrings that may too).
-        # Control commands keep remainder as well.
+    if name in ("type", "click_el", "double_el", "right_el",
+                "open") or name in CONTROL_COMMANDS:
+        # type/click_el/open keep the full remainder as one arg (text may
+        # contain spaces; element refs are title substrings; app names like
+        # "Visual Studio Code" contain spaces too). Control commands keep
+        # remainder as well.
         args = [rest] if rest else []
     else:
         args = rest.split() if rest else []
@@ -194,6 +198,35 @@ def classify(cmd: Command, ax_tree=None) -> Risk:
         # intended target is driven by the planner's EXPECTED line / click_el.
         return Risk.LOW
 
+    if name in ("double_el", "right_el"):
+        if not cmd.args:
+            return Risk.BLOCKED
+        return Risk.LOW
+
+    if name in ("double_xy", "right_xy"):
+        if len(cmd.args) < 2:
+            return Risk.BLOCKED
+        try:
+            float(cmd.args[0]); float(cmd.args[1])
+        except ValueError:
+            return Risk.BLOCKED
+        return Risk.LOW
+
+    if name == "drag":
+        if len(cmd.args) < 4:
+            return Risk.BLOCKED
+        try:
+            for a in cmd.args[:4]:
+                float(a)
+        except ValueError:
+            return Risk.BLOCKED
+        return Risk.LOW
+
+    if name in ("hold", "release"):
+        if not cmd.args or cmd.args[0].lower() != "mouse":
+            return Risk.BLOCKED
+        return Risk.LOW
+
     if name == "type":
         if not cmd.args:
             return Risk.BLOCKED
@@ -234,6 +267,11 @@ def classify(cmd: Command, ax_tree=None) -> Risk:
             return Risk.BLOCKED
         return Risk.LOW
 
+    if name == "open":
+        if not cmd.args or not cmd.args[0].strip():
+            return Risk.BLOCKED
+        return Risk.LOW
+
     if name == "wait":
         if not cmd.args:
             return Risk.BLOCKED
@@ -271,7 +309,8 @@ def is_layout_changing(cmd: Command) -> bool:
     """
     if cmd is None:
         return False
-    if cmd.name in {"click_el", "click_xy"}:
+    if cmd.name in {"click_el", "click_xy", "double_el", "double_xy",
+                    "right_el", "right_xy", "drag", "open"}:
         return True
     if cmd.name == "key":
         if not cmd.args:

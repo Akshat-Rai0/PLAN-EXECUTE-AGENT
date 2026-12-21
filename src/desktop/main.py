@@ -123,6 +123,56 @@ def doctor() -> int:
     return 0 if ok else 1
 
 
+def _set_env_flag(args: argparse.Namespace) -> None:
+    """Translate convenience flags into the env vars the modules read."""
+    if getattr(args, "fake_planner", None):
+        os.environ["DESKTOP_PLANNER_FAKE"] = args.fake_planner
+    if getattr(args, "fake_decider", None):
+        os.environ["DESKTOP_DECIDER_FAKE"] = args.fake_decider
+    if getattr(args, "notes_file", None):
+        os.environ["DESKTOP_NOTES_FILE"] = args.notes_file
+    if getattr(args, "tasks_file", None):
+        os.environ["DESKTOP_TASKS_FILE"] = args.tasks_file
+
+
+def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
+    """Trivial requests bypass the planner entirely (freefall instant.py)."""
+    from . import instant, safety
+    lines = instant.match_instant(goal)
+    if not lines:
+        return None
+    cmds = [safety.parse_command(ln) for ln in lines]
+    cmds = [c for c in cmds if c is not None]
+    if not cmds:
+        return None
+    print(f"[main] instant command: {'; '.join(c.raw for c in cmds)}")
+    if args.dry_run:
+        for c in cmds:
+            print(f"  would run: {c.raw} "
+                  f"(risk={safety.classify(c).value})")
+        return 0
+    try:
+        from . import act
+    except Exception as e:  # noqa: BLE001
+        _log(f"act unavailable: {e}")
+        return 1
+    ok_all = True
+    for c in cmds:
+        risk = safety.classify(c)
+        if risk is safety.Risk.BLOCKED:
+            print(f"  BLOCKED: {c.raw}")
+            ok_all = False
+            continue
+        if risk is safety.Risk.NEEDS_APPROVAL and not safety.approval_prompt(c):
+            print(f"  denied: {c.raw}")
+            ok_all = False
+            continue
+        ok, obs = act.execute(c, [])
+        print(f"  {'ok' if ok else 'FAIL'}: {c.raw} — {obs}")
+        ok_all = ok_all and ok
+    return 0 if ok_all else 1
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m src.desktop.main",
@@ -137,19 +187,57 @@ def _parser() -> argparse.ArgumentParser:
                    help="check permissions/config only; no agent run")
     p.add_argument("--work-dir", default=None,
                    help="directory for captured frames (default: tempdir)")
+    p.add_argument("--replay", default=None, metavar="DIR",
+                   help="play back images from DIR instead of live capture")
+    p.add_argument("--history", action="store_true",
+                   help="list recent runs and exit")
+    p.add_argument("--notes-file", default=None, metavar="PATH",
+                   help="per-app notes JSON (default ~/.config/desktop-agent/notes.json)")
+    p.add_argument("--tasks-file", default=None, metavar="PATH",
+                   help="run history JSONL (default ~/.config/desktop-agent/tasks.jsonl)")
+    p.add_argument("--fake-planner", default=None, metavar="FILE|TEXT",
+                   help="canned planner response (test hook)")
+    p.add_argument("--fake-decider", default=None, metavar="JSON",
+                   help='canned decider answers, e.g. \'{"done":0.9}\' (test hook)')
     return p
 
 
 def main() -> int:
     args = _parser().parse_args()
+    _set_env_flag(args)
     if args.doctor:
         return doctor()
+    if args.history:
+        from . import tasks
+        runs = tasks.list_runs()
+        if not runs:
+            print("no runs recorded yet")
+            return 0
+        for r in runs:
+            print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(r.get('ts', 0)))}"
+                  f"  {r.get('status', '?'):12} steps={r.get('steps', 0)}"
+                  f"  {r.get('goal', '')[:70]}")
+        return 0
     if not args.goal:
         _parser().error("goal is required unless --doctor is given")
     if args.max_steps < 1:
         _parser().error("--max-steps must be >= 1")
 
+    if args.replay:
+        from . import capture
+        try:
+            capture.set_frame_source(capture.ReplaySource(args.replay))
+        except ValueError as e:
+            _parser().error(str(e))
+        _log(f"replay mode: {args.replay}")
+
+    # Instant commands skip the planner entirely.
+    rc = _run_instant(args.goal, args)
+    if rc is not None:
+        return rc
+
     from . import brain
+    _log(f"running (press F13 to stop; DESKTOP_STOP_KEY to change)")
     result = brain.run_task(args.goal, dry_run=args.dry_run,
                             max_steps=args.max_steps,
                             work_dir=args.work_dir)
@@ -160,6 +248,11 @@ def main() -> int:
     print(f"\n== result{mode}: status={status} steps={steps} ==")
     for entry in history[-10:]:
         print(f"  {entry}")
+    try:
+        from . import tasks
+        tasks.record_run(args.goal, status, steps, history)
+    except Exception:  # noqa: BLE001
+        pass
     _log("done")
     return 0 if status == "done" else 1
 

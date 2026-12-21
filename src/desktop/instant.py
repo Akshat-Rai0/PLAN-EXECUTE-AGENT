@@ -1,0 +1,56 @@
+"""Instant commands: a small grammar matched BEFORE any model call
+(freefall instant.py). Saves planner quota on common one-liners.
+
+Anything unmatched returns None and goes to the model as usual.
+"""
+
+from __future__ import annotations
+
+import re
+
+_SCROLL_DIRECTIONS = {
+    "up": (0, -5), "down": (0, 5),
+    "left": (-5, 0), "right": (5, 0),
+}
+
+
+def match_instant(text: str) -> list[str] | None:
+    """Return planner command LINES for trivial requests, else None.
+
+    The returned lines go through the normal safety gate + executor —
+    instant matching never bypasses safety.
+    """
+    t = text.strip().lower()
+    if not t:
+        return None
+
+    m = re.fullmatch(r"(?:please\s+)?open\s+[\"']?(.+?)[\"']?", t)
+    if m:
+        name = m.group(1).strip()
+        # Reject task phrases ("open the settings and turn on dark mode"):
+        # app names are short and don't contain function words.
+        if (len(name.split()) <= 4
+                and not re.search(r"\b(and|the|to|in|on|for|with|settings|"
+                                  r"preferences|page|tab|window)\b", name)):
+            return [f'open "{name}"']
+
+    m = re.fullmatch(r"(?:please\s+)?press\s+([\w+\- ]+)", t)
+    if m:
+        return [f"key {m.group(1).strip()}"]
+
+    m = re.fullmatch(r"type\s+[\"']?(.+?)[\"']?$", t)
+    if m and len(m.group(1)) <= 200:
+        # parse_command keeps the whole remainder as one arg — no quotes.
+        return [f"type {m.group(1).strip()}"]
+
+    m = re.fullmatch(r"scroll\s+(up|down|left|right)(?:\s+(\d+))?", t)
+    if m:
+        d = _SCROLL_DIRECTIONS[m.group(1)]
+        n = int(m.group(2)) if m.group(2) else 1
+        return [f"scroll {d[0] * n} {d[1] * n}"]
+
+    m = re.fullmatch(r"wait\s+(\d+(?:\.\d+)?)", t)
+    if m:
+        return [f"wait {m.group(1)}"]
+
+    return None

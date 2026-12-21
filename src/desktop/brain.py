@@ -11,7 +11,7 @@ import tempfile
 import time
 from typing import Any
 
-from . import ax_tree, capture, decide, input_monitor, planner, safety
+from . import ax_tree, capture, decide, input_monitor, notes, planner, safety
 from .decide import Question
 from .input_monitor import InputMonitor
 from .planner import PlannerExhausted
@@ -22,6 +22,13 @@ MAX_ACTIONS_PER_BATCH = 5
 DONE_THRESHOLD = 0.7
 ANOMALY_THRESHOLD = 0.6
 MAX_CONSECUTIVE_FAILED = 3
+# Task-level done check after a batch that acted but didn't say done —
+# freefall's early_done_threshold: the planner is weak at declaring
+# victory, the decider (which sees the screenshot) is not.
+EARLY_DONE_THRESHOLD = 0.8
+# Verbs that can repeat-pointlessly; `wait` neither repeats nor resets.
+_REPEATABLE = {"click_el", "click_xy", "double_el", "double_xy",
+               "right_el", "right_xy", "drag", "type", "key", "scroll"}
 
 
 def _log(msg: str) -> None:
@@ -54,6 +61,31 @@ def _wait_for_user(monitor: InputMonitor) -> None:
     _log("user idle — resuming")
 
 
+def _settle(frame, work_dir: str, timeout: float = 1.5):
+    """Poll captures until the screen differs from `frame` or timeout.
+    Returns the newest Frame (freefall's app-response wait)."""
+    deadline = time.monotonic() + timeout
+    latest = frame
+    while time.monotonic() < deadline:
+        try:
+            latest = capture.capture_frame(work_dir)
+        except Exception:  # noqa: BLE001
+            break
+        if capture.frames_differ(frame, latest):
+            return latest
+        time.sleep(0.2)
+    return latest
+
+
+def _cursor_pos() -> tuple[float, float] | None:
+    try:
+        from Quartz import CGEventGetLocation
+        p = CGEventGetLocation(None)
+        return (p.x, p.y)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _parse_batch(raw: str) -> tuple[str, list[Command]]:
     """Split planner text into expected_outcome + ordered commands."""
     expected = ""
@@ -69,10 +101,17 @@ def _parse_batch(raw: str) -> tuple[str, list[Command]]:
     return expected, cmds
 
 
+def _done_question() -> Question:
+    """Task-level verification (freefall step_done): asks about the GOAL,
+    not just the batch's expected outcome."""
+    return Question("done", "noul",
+                    "Is the user's goal fully achieved on screen? "
+                    "Judge from the screenshot and AX elements.")
+
+
 def _decider_questions() -> list[Question]:
     return [
-        Question("done", "noul",
-                 "Did the batch achieve the expected outcome?"),
+        _done_question(),
         Question("anomaly", "noul",
                  "Did something unexpected appear (dialog, login wall, error)?"),
         Question("needs_user", "choice",
@@ -98,9 +137,19 @@ def run_task(goal: str, *, dry_run: bool = False,
     steps = 0
     status: str | None = None
     consecutive_failed = 0
+    # Repeated-step guard (ported from freefall brain/loop.py): the action
+    # raws of the last step that acted, the current step's so far, and how
+    # many steps in a row repeated them with no screen change.
+    prev_batch: list[str] = []
+    turn_actions: list[str] = []
+    repeat_streak = 0
+    repeat_blocked = 0
+    replans = 0
+    MAX_REPLANS = 3
 
     monitor = InputMonitor()
     monitor.start()
+    monitor.clear_stop()  # don't inherit a stop keypress from a prior run
     # The CGEventTap is created on the monitor thread — wait briefly for it
     # before deciding availability, otherwise we warn on a startup race.
     for _ in range(20):
@@ -130,6 +179,11 @@ def run_task(goal: str, *, dry_run: bool = False,
             _wait_for_user(monitor)
             if monitor.user_active:
                 continue
+            if monitor.stop_requested:
+                _hist(history, f"step{steps + 1} emergency stop key pressed")
+                _log("emergency stop requested")
+                status = "stopped"
+                break
 
             steps += 1
             step = steps
@@ -153,7 +207,13 @@ def run_task(goal: str, *, dry_run: bool = False,
 
             # -- planner ---------------------------------------------------
             try:
-                raw = planner.plan_next(goal, history, ax_text, frame.path, step)
+                app_note = notes.note_for_app(ax_tree.get_focused_app())
+            except Exception:  # noqa: BLE001
+                app_note = None
+            try:
+                raw = planner.plan_next(goal, history, ax_text, frame.path,
+                                        step, cursor=_cursor_pos(),
+                                        app_note=app_note)
             except PlannerExhausted as e:
                 _hist(history, f"step{step} planner exhausted: {e}")
                 status = "stuck"
@@ -164,6 +224,23 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if consecutive_failed > MAX_CONSECUTIVE_FAILED:
                     status = "stuck"
                 continue
+
+            # -- stale-plan check (freefall _replan_watch, synchronous) ----
+            # The screen may have changed while the planner was thinking
+            # (user acted, a dialog popped). If it did and we didn't cause
+            # it, discard this batch and replan on the fresh frame.
+            if (not dry_run and not capture.is_replay()
+                    and replans < MAX_REPLANS):
+                try:
+                    mid = capture.capture_frame(work_dir)
+                    if capture.frames_differ(frame, mid):
+                        replans += 1
+                        _hist(history, f"step{step} screen changed during "
+                                      "planning — replanning on fresh frame")
+                        _log(f"step {step} replan ({replans}/{MAX_REPLANS})")
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
 
             expected_outcome, cmds = _parse_batch(raw)
             if expected_outcome:
@@ -177,6 +254,8 @@ def run_task(goal: str, *, dry_run: bool = False,
             batch_failed = False
             executed: list[str] = []
             action_count = 0
+            turn_actions = []
+            repeat_blocked = 0
             i = 0
             while i < len(cmds):
                 cmd = cmds[i]
@@ -205,6 +284,18 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if action_count >= MAX_ACTIONS_PER_BATCH:
                     _hist(history, f"step{step} batch cap ({MAX_ACTIONS_PER_BATCH})")
                     break
+
+                # repeated-step guard: skip a mutating command that would
+                # start a third identical run of the previous step's actions
+                if cmd.name in _REPEATABLE:
+                    turn_actions.append(cmd.raw)
+                    if (repeat_streak >= 1
+                            and turn_actions == prev_batch[:len(turn_actions)]):
+                        _hist(history, f"step{step} {cmd.raw} → "
+                                      "skipped: repeated action")
+                        _log(f"step {step} skipped repeated: {cmd.raw}")
+                        repeat_blocked += 1
+                        continue
 
                 monitor.wait_if_paused(0.2)
 
@@ -262,7 +353,8 @@ def run_task(goal: str, *, dry_run: bool = False,
                               f"{' '.join(cmd.args)} → {'ok' if ok else 'fail'}: {obs}")
                 _log(f"step {step} {cmd.name} → {'ok' if ok else 'fail'}: {obs[:80]}")
                 executed.append(cmd.raw)
-                if cmd.name in ("click_el", "click_xy"):
+                if cmd.name in ("click_el", "click_xy", "double_el",
+                                "double_xy", "right_el", "right_xy", "drag"):
                     click_executed = True
                 if not ok:
                     batch_failed = True
@@ -273,12 +365,19 @@ def run_task(goal: str, *, dry_run: bool = False,
             if not executed and not done_emitted and not ask_emitted:
                 batch_failed = True
 
-            # -- anomaly: click executed but screen didn't change ----------
+            # -- post-batch frame: anomaly + repeat guard + decider --------
+            # _settle waits for the screen to react (freefall app-response
+            # wait) so the decider/planner see the RESULT, not a mid-animation
+            # frame — this was the done-rejection bug.
             anomaly = False
-            if click_executed and not dry_run:
+            moved = False
+            latest_frame = frame
+            if executed and not dry_run:
                 try:
-                    post = capture.capture_frame(work_dir)
-                    anomaly = not capture.frames_differ(frame, post)
+                    post = _settle(frame, work_dir)
+                    latest_frame = post
+                    moved = capture.frames_differ(frame, post)
+                    anomaly = click_executed and not moved
                 except Exception:  # noqa: BLE001
                     anomaly = False
                 if anomaly:
@@ -298,7 +397,10 @@ def run_task(goal: str, *, dry_run: bool = False,
                     "commands_executed": executed[-10:],
                     "ax_diff": ("unchanged" if post_hash == pre_hash else "changed"),
                     "ax_elements": len(post_tree),
+                    "ax_elements_text": ax_tree.element_summary(post_tree)[:1500],
                     "history_tail": history[-5:],
+                    # internal: decide.py attaches this as image evidence
+                    "_screenshot_path": latest_frame.path,
                 }
                 try:
                     answers = decide.decide(state, _decider_questions())
@@ -318,6 +420,21 @@ def run_task(goal: str, *, dry_run: bool = False,
                                   f"(p={done_prob:.2f})")
                     status = "done"
                     break
+                if done_emitted and done_ans is None:
+                    # Planner claimed done but every decider backend failed —
+                    # freefall's "unverified": don't repeat the action blindly.
+                    _hist(history, f"step{step} done claimed, no decider "
+                                  "verdict — unverified")
+                    status = "unverified"
+                    break
+                if done_emitted:
+                    # Planner claimed done, verifier disagreed — tell it
+                    # explicitly so it doesn't emit `done` again blindly
+                    # (freefall feeds the same feedback into the next turn).
+                    _hist(history, f"step{step} verifier says NOT done "
+                                  f"(p={done_prob:.2f}) — keep going or "
+                                  "ask_user")
+                    _log(f"step {step} done rejected p={done_prob:.2f}")
 
                 if needs_choice and needs_choice != "none":
                     _log(f"step {step} decider needs_user={needs_choice}")
@@ -341,6 +458,60 @@ def run_task(goal: str, *, dry_run: bool = False,
                     _hist(history, f"step{step} decider flagged anomaly "
                                   f"(p={anom_prob:.2f}) — replanning")
                     batch_failed = True
+
+            # -- early done verification ------------------------------------
+            # The planner often fails to say `done` even when the goal is
+            # visibly achieved. Ask the decider about the whole task while
+            # the screenshot still shows the result (freefall does the same
+            # with early_done_threshold, concurrently with the next turn).
+            if (status is None and executed and not dry_run
+                    and not done_emitted and not ask_emitted):
+                try:
+                    post_tree = ax_tree.get_ax_tree()
+                except Exception:  # noqa: BLE001
+                    post_tree = []
+                try:
+                    eanswers = decide.decide({
+                        "goal": goal,
+                        "expected_outcome": expected_outcome or goal,
+                        "commands_executed": executed[-10:],
+                        "ax_elements_text":
+                            ax_tree.element_summary(post_tree)[:1500],
+                        "history_tail": history[-5:],
+                        "_screenshot_path": latest_frame.path,
+                    }, [_done_question()])
+                except Exception as e:  # noqa: BLE001
+                    _hist(history, f"step{step} early-decider error: {e}")
+                    eanswers = {}
+                done_p = getattr(eanswers.get("done"), "probability", None) or 0.0
+                if done_p >= EARLY_DONE_THRESHOLD:
+                    _hist(history, f"step{step} early done verified "
+                                  f"(p={done_p:.2f})")
+                    _log(f"step {step} early done verified p={done_p:.2f}")
+                    status = "done"
+                    break
+
+            # -- repeated-step guard bookkeeping ----------------------------
+            # A repeat only counts when the screen did NOT change: the same
+            # click on a wizard's Next that keeps changing the screen is
+            # progress, not being stuck (freefall _after_repeat).
+            if turn_actions:
+                if turn_actions == prev_batch and not moved:
+                    repeat_streak += 1
+                else:
+                    repeat_streak = 0
+                prev_batch = list(turn_actions)
+                if repeat_blocked and repeat_blocked == len(turn_actions):
+                    repeat_streak += 1  # the skipped copy counts as another run
+                    _hist(history, f"step{step} stuck: only repeated the "
+                                  f"same actions {repeat_streak} times")
+                    status = "stuck"
+                    break
+                if repeat_streak == 1:
+                    _hist(history, f"step{step} note: identical actions as "
+                                  "last step had no effect — do something "
+                                  "different or ask_user")
+                    _log(f"step {step} repeat streak=1 — warned planner")
 
             # -- consecutive-failure safety cap -----------------------------
             if batch_failed:

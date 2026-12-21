@@ -9,6 +9,7 @@ import base64
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -31,13 +32,20 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:ge
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 TIMEOUT = httpx.Timeout(60.0)
 MAX_RETRIES = 1
+# 503/429 on free tiers are usually transient congestion — retry the SAME
+# provider with backoff before falling through the chain.
+HTTP_ATTEMPTS = 3
+RETRY_BACKOFF = (2.0, 6.0)
 
 # Every non-empty line must fully match a command form — prose or garbage
 # anywhere in the response invalidates the whole batch.
 _VALID_LINE_RE = re.compile(
-    r"^\s*(EXPECTED:.*|click_el\s+\S.*|click_xy\s+\S+\s+\S+.*|type\s+\S.*|"
-    r"key\s+\S+.*|scroll\s+\S+\s+\S+.*|wait\s+\S+.*|done\s*|done_batch\s*|"
-    r"ask_user\s+\S.*)\s*$"
+    r"^\s*(EXPECTED:.*|click_el\s+\S.*|click_xy\s+\S+\s+\S+.*|"
+    r"double_el\s+\S.*|double_xy\s+\S+\s+\S+.*|right_el\s+\S.*|"
+    r"right_xy\s+\S+\s+\S+.*|drag\s+\S+\s+\S+\s+\S+\s+\S+.*|"
+    r"hold\s+mouse\s*|release\s+mouse\s*|type\s+\S.*|"
+    r"key\s+\S+.*|scroll\s+\S+\s+\S+.*|wait\s+\S+.*|open\s+\S.*|done\s*|"
+    r"done_batch\s*|ask_user\s+\S.*)\s*$"
 )
 
 
@@ -64,6 +72,23 @@ def _provider_chain() -> list[tuple[str, str]]:
     return chain or [("google", "gemini-3.5-flash-lite")]
 
 
+def _post_with_retry(client: httpx.Client, url: str, *, json: dict,
+                     headers: dict, tag: str) -> httpx.Response:
+    """POST with bounded retry+backoff on 429/5xx; other statuses raise."""
+    for attempt in range(HTTP_ATTEMPTS):
+        r = client.post(url, json=json, headers=headers)
+        if r.status_code == 429 or r.status_code >= 500:
+            if attempt < HTTP_ATTEMPTS - 1:
+                delay = RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)]
+                _log(f"{tag} HTTP {r.status_code} — retry in {delay:.0f}s "
+                     f"({attempt + 1}/{HTTP_ATTEMPTS - 1})")
+                time.sleep(delay)
+                continue
+        r.raise_for_status()
+        return r
+    raise AssertionError("unreachable")
+
+
 def _google_call(model: str, prompt: str, img_b64: str, api_key: str) -> str:
     url = GEMINI_URL.format(model=model)
     body = {
@@ -77,8 +102,7 @@ def _google_call(model: str, prompt: str, img_b64: str, api_key: str) -> str:
     }
     headers = {"x-goog-api-key": api_key}
     with httpx.Client(timeout=TIMEOUT, transport=httpx.HTTPTransport(retries=MAX_RETRIES)) as c:
-        r = c.post(url, json=body, headers=headers)
-    r.raise_for_status()
+        r = _post_with_retry(c, url, json=body, headers=headers, tag=model)
     cands = r.json().get("candidates") or []
     parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
     text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
@@ -103,8 +127,7 @@ def _openrouter_call(model: str, prompt: str, img_b64: str, api_key: str) -> str
     }
     headers = {"Authorization": f"Bearer {api_key}"}
     with httpx.Client(timeout=TIMEOUT, transport=httpx.HTTPTransport(retries=MAX_RETRIES)) as c:
-        r = c.post(OPENROUTER_URL, json=body, headers=headers)
-    r.raise_for_status()
+        r = _post_with_retry(c, OPENROUTER_URL, json=body, headers=headers, tag=model)
     choices = r.json().get("choices") or []
     text = (choices[0].get("message") or {}).get("content", "") if choices else ""
     if not isinstance(text, str) or not text.strip():
@@ -113,7 +136,8 @@ def _openrouter_call(model: str, prompt: str, img_b64: str, api_key: str) -> str
 
 
 def _build_prompt(goal: str, history: list[str], ax_text: str,
-                  step: int) -> str:
+                  step: int, cursor: tuple[float, float] | None = None,
+                  app_note: str | None = None) -> str:
     hist_lines = []
     for h in history[-10:]:
         hist_lines.append(h[:200])
@@ -127,10 +151,15 @@ def _build_prompt(goal: str, history: list[str], ax_text: str,
         "  EXPECTED: <one-line expected outcome for this batch>   # MUST be first line\n"
         "  click_el <index|title-substring>   # click an accessibility element\n"
         "  click_xy <x> <y>                    # click screen coordinates\n"
+        "  double_el <ref> / double_xy <x> <y> # double-click\n"
+        "  right_el <ref> / right_xy <x> <y>   # right-click (context menu)\n"
+        "  drag <x1> <y1> <x2> <y2>            # click-drag between points\n"
+        "  hold mouse / release mouse          # press and hold left button\n"
         "  type <text>                         # type text into focused field\n"
         "  key <combo>                         # e.g. cmd+s, return, esc\n"
         "  scroll <dx> <dy>\n"
         "  wait <seconds>\n"
+        "  open \"<App Name>\"               # launch or focus an app\n"
         "  done                                # task complete\n"
         "  done_batch                          # optional batch boundary marker\n"
         "  ask_user <question>                 # pause for human answer\n\n"
@@ -143,17 +172,44 @@ def _build_prompt(goal: str, history: list[str], ax_text: str,
         "- 'done' only when the goal is fully achieved.\n\n"
         f"GOAL: {goal}\n\n"
         f"STEP: {step}\n\n"
-        f"ACCESSIBILITY ELEMENTS:\n{ax}\n\n"
+        + (f"CURSOR POSITION: ({cursor[0]:.0f}, {cursor[1]:.0f})\n\n"
+           if cursor else "")
+        + (f"APP NOTE (user instruction for this app): {app_note}\n\n"
+           if app_note else "")
+        + f"ACCESSIBILITY ELEMENTS:\n{ax}\n\n"
         f"RECENT HISTORY:\n{hist}\n\n"
         "The attached screenshot shows the current screen. Reply now with "
         "the next batch of commands only."
     )
 
 
+def _fake_plan(step: int) -> str | None:
+    """DESKTOP_PLANNER_FAKE: path to a file whose lines are returned as the
+    planner response (same lines every step), or inline text containing
+    '\\n'. Returns None when unset. For tests/replay only."""
+    spec = os.getenv("DESKTOP_PLANNER_FAKE", "").strip()
+    if not spec:
+        return None
+    try:
+        p = Path(spec)
+        if p.is_file():
+            return p.read_text().strip()
+        return spec.replace("\\n", "\n").strip()
+    except OSError:
+        return None
+
+
 def plan_next(goal: str, history: list[str], ax_text: str,
-              screenshot_path: str, step: int) -> str:
+              screenshot_path: str, step: int,
+              cursor: tuple[float, float] | None = None,
+              app_note: str | None = None) -> str:
     """Return raw planner text: EXPECTED: line + command lines."""
-    prompt = _build_prompt(goal, history, ax_text, step)
+    fake = _fake_plan(step)
+    if fake:
+        _log(f"fake planner response (step {step})")
+        return fake
+    prompt = _build_prompt(goal, history, ax_text, step,
+                           cursor=cursor, app_note=app_note)
     try:
         img = Path(screenshot_path).read_bytes()
     except OSError as e:

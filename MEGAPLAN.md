@@ -255,3 +255,64 @@ data: <b64>}}]}]`. Verified: `gemini-3.5-flash-lite` accepts images (HTTP 200).
 `POST https://openrouter.ai/api/v1/chat/completions`, image as
 `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}`.
 Free models currently return 429/503 under load — last resort only.
+
+---
+
+# PHASE 2 — Freefall feature import (high-level parity)
+
+Goal: close the remaining *agent-capability* gap with freefall, then run the
+test suite. Product surface (voice app, MCP server, web UI, packaged DMG)
+stays out — this is still a CLI agent.
+
+## P2a — Loop parity (brain.py / act.py / planner.py)
+
+| # | Feature | Source in freefall | Effort |
+|---|---------|--------------------|--------|
+| 1 | **Settle before observe** — wait for screen to react after a batch (frame-change poll, ~1.5s cap) before next planner/decider call | `brain/loop.py` `_settle`, `app_response_timeout_s` | S |
+| 2 | **needs_replan watch** — if the screen changes unexpectedly *during* the planner call (user did something, dialog popped), abort the stale batch and replan | `brain/loop.py` `_replan_watch` | M |
+| 3 | **Richer planner context** — cursor position, held modifiers, confirmed-commands list and feedback as separate channels (not just history_tail) | `brain/prompt.py` `build_context` | S |
+| 4 | **`open "App Name"`** command — launch/focus apps by name via NSWorkspace/AppleScript | `commands.py` `open`, prompt.py | S |
+| 5 | **Mouse verbs** — `double`/`right` click variants, `drag x1 y1 x2 y2`, `hold mouse`/`release mouse` | `commands.py`, `act/events.py` | M |
+| 6 | **AXPress for click_el** — try `AXUIElementPerformAction(el, kAXPressAction)` first, CGEvent center-click fallback (original spec promised this; currently center-click only) | `act/ax.py` `press()` | S |
+| 7 | **Task-level done question** — done verification asks "is the user's GOAL achieved" with screenshot, not just batch expected_outcome | `loop.py` `_verify_done`/`step_done` | S |
+| 8 | **Unverified status** — distinguish `done` (decider-confirmed) from `unverified` (planner said done, decider unreachable/failed) | `RunResult.status` values | S |
+
+## P2b — Safety & testability
+
+| # | Feature | Source | Effort |
+|---|---------|--------|--------|
+| 9 | **Risk floor rule** — element/dialog whose own name matches risky words (Delete, Send, Pay, Submit) forces approval regardless of any score; catches decider variance | `safety/gate.py` `floor()` | S |
+| 10 | **Emergency stop** — dedicated hotkey (e.g. F13 or ctrl+cmd+.) kills the run instantly, releases held input | `safety/killswitch.py` | S |
+| 11 | **`--replay DIR` fake-screen mode** — feed recorded JPEG frames instead of live capture; enables deterministic E2E tests of the whole loop | `capture/backends.py` + freefall `replay` CLI | M |
+| 12 | **Scripted decider/planner fakes** — env-var hooks (`DESKTOP_PLANNER_FAKE`, `DESKTOP_DECIDER_FAKE`) returning canned responses for tests | `decide/fake.py`, `providers/fake.py` | S |
+| 13 | **Eval harness** — JSONL task suite (goal + expected status) runnable via replay mode; success-rate report | `bench_live.py` concept | M |
+
+## P2c — Convenience (quota savers)
+
+| # | Feature | Source | Effort |
+|---|---------|--------|--------|
+| 14 | **Instant commands** — small grammar matched *before* any model call: "click", "type X", "scroll down", "press cmd+space", "again"; saves planner calls entirely | `instant.py` | M |
+| 15 | **Per-app notes** — `~/.config/desktop-agent/notes.json` {"Safari": "prefer reader mode"} injected into planner prompt for the frontmost app | `app_notes.py` | S |
+| 16) **Task store** — JSON file of runs (goal, status, steps, history) for `--history` review; no SQLite | `tasks/` concept, simplified | S |
+
+## Explicitly still OUT (product surface, not agent capability)
+
+- Voice/STT/TTS, push-to-talk, realtime live sessions (`audio/`, `live/`)
+- MCP server, `serve`, web UI, run visualizer (`server/`, `mcp/`)
+- Draw/point/guide overlay modes (need a GUI companion — `draw.py`, `point/`)
+- Windows/Linux, platform abstraction
+- Model catalog management, auto-update, telemetry
+- Browser-use/DOM tooling, persistent memory/RAG
+
+## Test plan (after import)
+
+1. **Unit**: command parsing (new verbs), instant-command grammar, floor rule, repeat guard edge cases, replay-mode frame feeding.
+2. **Replay E2E**: recorded frame sequences → assert status transitions without touching the screen.
+3. **Live smoke** (manual, user-run): spotlight task, open-app task, type-into-field task — the three canonical flows.
+4. **Regression**: re-run the exact failing scenarios from this session (cmd+space loop, 503 storm, decider done-rejection).
+
+## Build order
+
+Wave A (parallel): #1 settle, #4 open, #6 AXPress, #7 done-question, #9 floor, #10 kill switch, #12 fakes
+Wave B: #2 replan watch, #3 context, #5 mouse verbs, #8 unverified, #11 replay, #14 instant, #15 notes, #16 task store
+Wave C: #13 eval harness + full test pass

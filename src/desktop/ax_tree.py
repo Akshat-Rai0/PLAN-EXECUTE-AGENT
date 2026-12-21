@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from typing import Any
 
 from ApplicationServices import (
     AXIsProcessTrusted,
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
+    AXUIElementPerformAction,
     AXValueGetValue,
     kAXErrorSuccess,
     kAXValueCGPointType,
@@ -37,6 +39,9 @@ class AXElement:
     actions: list[str] = field(default_factory=list)
     pid: int | None = None
     subrole: str = ""
+    # Raw AXUIElement — only valid while the source app is alive; use
+    # immediately (press_element) and never persist across steps.
+    ref: Any = None
 
 
 def _ax(element, attr: str):
@@ -146,6 +151,7 @@ def get_ax_tree(max_nodes: int = 80) -> list[AXElement]:
                 x=x, y=y, w=w, h=h, actions=actions,
                 pid=pid if isinstance(pid, int) else None,
                 subrole=_ax_str(el, "AXSubrole"),
+                ref=el,
             ))
 
         children = []
@@ -195,6 +201,18 @@ def focused_element_info() -> dict | None:
         "subrole": _ax_str(focused, "AXSubrole"),
         "title": title,
     }
+
+
+def press_element(el: AXElement) -> bool:
+    """AXPress the element directly. Returns False when the action is
+    unsupported or the ref is stale — caller falls back to CGEvent click."""
+    ref = getattr(el, "ref", None)
+    if ref is None:
+        return False
+    try:
+        return AXUIElementPerformAction(ref, "AXPress") == kAXErrorSuccess
+    except Exception:
+        return False
 
 
 def element_summary(tree: list[AXElement]) -> str:

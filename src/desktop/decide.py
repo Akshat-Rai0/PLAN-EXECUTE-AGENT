@@ -1,7 +1,10 @@
+import base64
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import httpx
@@ -18,7 +21,8 @@ DEFAULT_DECIDER_MODELS = (
 )
 
 TIMEOUT = 20.0
-MAX_ATTEMPTS = 2  # initial try + 1 retry
+MAX_ATTEMPTS = 3  # 503/429 on free tiers are transient — back off between tries
+RETRY_BACKOFF = (2.0, 6.0)
 
 
 class MalformedDecision(ValueError):
@@ -78,6 +82,9 @@ def _post_json(url: str, headers: dict, body: dict) -> dict:
     last_exc: Exception | None = None
     with httpx.Client(timeout=TIMEOUT) as client:
         for attempt in range(MAX_ATTEMPTS):
+            if attempt:
+                delay = RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
+                time.sleep(delay)
             try:
                 resp = client.post(url, headers=headers, json=body)
                 if resp.status_code == 429 or resp.status_code >= 500:
@@ -174,14 +181,36 @@ def _extract_answers(data: dict, questions: list[Question], backend: str) -> dic
     return out
 
 
-def _google_decide(model: str, state: dict, questions: list[Question]) -> dict[str, Answer]:
+_IMAGE_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".png": "image/png", ".webp": "image/webp"}
+_MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
+
+def _image_block(screenshot_path: str | None) -> dict | None:
+    """Build a Decisions-API image content block from a local file."""
+    if not screenshot_path:
+        return None
+    p = Path(screenshot_path)
+    mime = _IMAGE_MIME.get(p.suffix.lower())
+    if mime is None or not p.is_file() or p.stat().st_size > _MAX_IMAGE_BYTES:
+        return None
+    return {"type": "image", "mime_type": mime,
+            "data": base64.b64encode(p.read_bytes()).decode()}
+
+
+def _google_decide(model: str, state: dict, questions: list[Question],
+                   screenshot_path: str | None = None) -> dict[str, Answer]:
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise MalformedDecision("GEMINI_API_KEY not set")
     q_payload = {q.name: _question_payload(q) for q in questions}
+    # input accepts multimodal content blocks — attach the post-action
+    # screenshot so 'did it work?' is verified visually, not guessed.
+    img = _image_block(screenshot_path)
     body = {
         "model": model,
-        "input": _serialize_state(state),
+        "input": ([{"type": "text", "text": _serialize_state(state)}]
+                  + ([img] if img else [])),
         "questions": q_payload,
     }
     data = _post_json(
@@ -232,19 +261,58 @@ def _specs() -> list[str]:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
+def _fake_answers(questions: list[Question]) -> dict[str, Answer]:
+    """DESKTOP_DECIDER_FAKE: JSON object mapping question name → value.
+    Values: number → noul probability; string → choice; {"score": n} → score.
+    Missing questions get conservative defaults (noul 0.0, choice first
+    option). For tests/replay only — bypasses all providers."""
+    spec = os.getenv("DESKTOP_DECIDER_FAKE", "").strip()
+    table: dict = {}
+    if spec:
+        try:
+            table = json.loads(spec)
+            if not isinstance(table, dict):
+                table = {}
+        except json.JSONDecodeError:
+            table = {}
+    out: dict[str, Answer] = {}
+    for q in questions:
+        ans = Answer(name=q.name, kind=q.kind, backend="fake")
+        v = table.get(q.name)
+        if q.kind == "noul":
+            ans.probability = float(v) if isinstance(v, (int, float)) else 0.0
+        elif q.kind == "choice":
+            opts = q.options or []
+            ans.choice = str(v) if v in opts else (opts[0] if opts else "")
+        elif q.kind == "score":
+            ans.score = float(v) if isinstance(v, (int, float)) else 0.0
+        out[q.name] = ans
+    return out
+
+
 def decide(state: dict, questions: list[Question]) -> dict[str, Answer]:
     """Batch all questions into ONE request per provider; fall through the
     DECIDER_MODELS chain on any failure; local heuristic is the floor.
-    Never raises."""
+    Never raises.
+
+    state may carry "_screenshot_path": local image path attached as visual
+    evidence for providers that accept image input (Google Decisions API).
+    """
     if not questions:
         return {}
+    if os.getenv("DESKTOP_DECIDER_FAKE", "").strip():
+        return _fake_answers(questions)
+    state = dict(state)
+    screenshot_path = state.pop("_screenshot_path", None)
     last_error: Exception | None = None
     for spec in _specs():
         vendor, _, model = spec.partition(":")
         try:
             if vendor == "google":
-                return _google_decide(model, state, questions)
+                return _google_decide(model, state, questions, screenshot_path)
             if vendor == "openrouter":
+                # OpenRouter decisions `state` stays text/JSON in v1 —
+                # image blocks in `state` are unverified for this endpoint.
                 return _openrouter_decide(model, state, questions)
             if vendor == "local":
                 return _local_decide(questions)

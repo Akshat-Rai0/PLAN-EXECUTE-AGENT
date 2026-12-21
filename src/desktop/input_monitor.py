@@ -21,6 +21,14 @@ import time
 PAUSE_WINDOW_SECONDS = float(os.environ.get("DESKTOP_PAUSE_SECONDS", "1.5"))
 _SYNTHETIC_WINDOW = 0.35  # ignore events this long after note_synthetic()
 
+# Emergency-stop hotkey: F13 by default (rarely bound), override with
+# DESKTOP_STOP_KEY=f14|f15|f16|f17|f18|f19. Latched until brain clears it.
+_STOP_KEYCODES = {"f13": 105, "f14": 107, "f15": 113, "f16": 106,
+                  "f17": 64, "f18": 79, "f19": 80}
+STOP_KEYCODE = _STOP_KEYCODES.get(
+    os.environ.get("DESKTOP_STOP_KEY", "f13").lower(), 105)
+STOP_KEY_NAME = os.environ.get("DESKTOP_STOP_KEY", "f13").upper()
+
 # HID event types that count as "the user touched something".
 _EVENT_TYPES = (
     1,   # kCGEventLeftMouseDown
@@ -57,14 +65,21 @@ class InputMonitor:
         self._thread: threading.Thread | None = None
         self._stopped = threading.Event()
         self._available = False
+        self._stop_flag = False
 
     # -- tap callback --------------------------------------------------------
 
     def _on_cgevent(self, proxy, event_type, event, user_info):
         try:
-            from Quartz import CGEventGetIntegerValueField, kCGEventSourceUnixProcessID
-            src_pid = CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID)
+            from Quartz import (CGEventGetIntegerValueField,
+                                kCGEventSourceUnixProcessID, kCGKeyboardEventKeycode)
             now = time.monotonic()
+            # Emergency stop: F-key keydown latches regardless of source —
+            # the agent never posts F-keys itself.
+            if event_type == 10:  # kCGEventKeyDown
+                if CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) == STOP_KEYCODE:
+                    self._stop_flag = True
+            src_pid = CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID)
             with self._lock:
                 synthetic = now < self._synthetic_until
             # Our own posted events carry this process's PID as their source.
@@ -152,6 +167,14 @@ class InputMonitor:
             if not self._available or self._last_event == 0.0:
                 return False
             return (time.monotonic() - self._last_event) < PAUSE_WINDOW_SECONDS
+
+    @property
+    def stop_requested(self) -> bool:
+        """True once the emergency-stop key (F13) has been pressed."""
+        return self._stop_flag
+
+    def clear_stop(self) -> None:
+        self._stop_flag = False
 
     def wait_if_paused(self, timeout: float = 0.2) -> None:
         """Block while the user is active, up to `timeout` seconds total."""

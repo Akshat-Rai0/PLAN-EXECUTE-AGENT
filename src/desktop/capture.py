@@ -69,7 +69,13 @@ def _jpeg_dimensions(jpeg_path: str) -> tuple[int, int]:
 
 
 def capture_frame(work_dir: str) -> Frame:
-    """Capture the screen, save a downscaled JPEG in work_dir, return Frame."""
+    """Capture the screen — or the next replay frame when a source is set."""
+    if _FRAME_SOURCE is not None:
+        return _FRAME_SOURCE.next_frame(work_dir)
+    return _capture_live(work_dir)
+
+
+def _capture_live(work_dir: str) -> Frame:
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     timestamp = time.time()
@@ -112,3 +118,58 @@ def frames_differ(a: Frame, b: Frame) -> bool:
     """True if two frames are perceptually different."""
     diff = bin(a.dhash ^ b.dhash).count("1")
     return diff > DIFF_THRESHOLD
+
+
+# -- replay source ------------------------------------------------------------
+# Deterministic screen for tests: feed recorded frames instead of live
+# capture. set_frame_source() swaps what capture_frame() returns.
+
+_FRAME_SOURCE = None
+
+
+class ReplaySource:
+    """Cycles through image files in a directory (sorted by name).
+
+    Each call to next_frame() yields the next image converted to a
+    <=1280px JPEG in work_dir; wraps around at the end.
+    """
+
+    def __init__(self, directory: str):
+        d = Path(directory)
+        if not d.is_dir():
+            raise ValueError(f"replay dir not found: {directory}")
+        self._files = sorted(
+            p for p in d.iterdir()
+            if p.suffix.lower() in (".jpg", ".jpeg", ".png")
+        )
+        if not self._files:
+            raise ValueError(f"replay dir has no images: {directory}")
+        self._i = 0
+
+    def next_frame(self, work_dir: str) -> Frame:
+        src = self._files[self._i % len(self._files)]
+        self._i += 1
+        work = Path(work_dir)
+        work.mkdir(parents=True, exist_ok=True)
+        timestamp = time.time()
+        jpeg_path = work / f"replay_{timestamp:.6f}_{uuid.uuid4().hex[:8]}.jpg"
+        _run([
+            "sips", "-Z", "1280", "-s", "format", "jpeg",
+            "-s", "formatOptions", "70", str(src), "--out", str(jpeg_path),
+        ])
+        width, height = _jpeg_dimensions(str(jpeg_path))
+        return Frame(
+            path=str(jpeg_path), width=width, height=height,
+            timestamp=timestamp, dhash=_dhash(str(jpeg_path)),
+        )
+
+
+def set_frame_source(src) -> None:
+    """Install a ReplaySource (or any object with next_frame(work_dir)).
+    Pass None to restore live screencapture."""
+    global _FRAME_SOURCE
+    _FRAME_SOURCE = src
+
+
+def is_replay() -> bool:
+    return _FRAME_SOURCE is not None
