@@ -23,6 +23,7 @@ class PlannerExhausted(RuntimeError):
 
 
 DEFAULT_MODELS = (
+    "google:gemini-helium,"
     "google:gemini-3.5-flash-lite,"
     "google:gemma-4-31b-it,"
     "openrouter:nvidia/nemotron-3.5-super-vl:free"
@@ -98,7 +99,9 @@ def _google_call(model: str, prompt: str, img_b64: str, api_key: str) -> str:
                 {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
             ],
         }],
-        "generationConfig": {"temperature": 0, "maxOutputTokens": 1500},
+        # 8192: thinking models (gemini-helium) burn output budget on
+        # reasoning — 1500 produced empty responses live.
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 8192},
     }
     headers = {"x-goog-api-key": api_key}
     with httpx.Client(timeout=TIMEOUT, transport=httpx.HTTPTransport(retries=MAX_RETRIES)) as c:
@@ -137,7 +140,8 @@ def _openrouter_call(model: str, prompt: str, img_b64: str, api_key: str) -> str
 
 def _build_prompt(goal: str, history: list[str], ax_text: str,
                   step: int, cursor: tuple[float, float] | None = None,
-                  app_note: str | None = None) -> str:
+                  app_note: str | None = None,
+                  background_app: str | None = None) -> str:
     hist_lines = []
     for h in history[-10:]:
         hist_lines.append(h[:200])
@@ -176,6 +180,13 @@ def _build_prompt(goal: str, history: list[str], ax_text: str,
            if cursor else "")
         + (f"APP NOTE (user instruction for this app): {app_note}\n\n"
            if app_note else "")
+        + (f"BACKGROUND MODE: You control only '{background_app}'. The user "
+           "is actively using the machine. Do not emit key cmd+space, "
+           "key cmd+option+space, key cmd+tab, or key cmd+shift+tab: they "
+           "are refused and the rest of that planner turn is skipped. "
+           "Do not click outside this app's windows; act only on the "
+           "elements listed.\n\n"
+           if background_app else "")
         + f"ACCESSIBILITY ELEMENTS:\n{ax}\n\n"
         f"RECENT HISTORY:\n{hist}\n\n"
         "The attached screenshot shows the current screen. Reply now with "
@@ -202,14 +213,16 @@ def _fake_plan(step: int) -> str | None:
 def plan_next(goal: str, history: list[str], ax_text: str,
               screenshot_path: str, step: int,
               cursor: tuple[float, float] | None = None,
-              app_note: str | None = None) -> str:
+              app_note: str | None = None,
+              background_app: str | None = None) -> str:
     """Return raw planner text: EXPECTED: line + command lines."""
     fake = _fake_plan(step)
     if fake:
         _log(f"fake planner response (step {step})")
         return fake
     prompt = _build_prompt(goal, history, ax_text, step,
-                           cursor=cursor, app_note=app_note)
+                           cursor=cursor, app_note=app_note,
+                           background_app=background_app)
     try:
         img = Path(screenshot_path).read_bytes()
     except OSError as e:

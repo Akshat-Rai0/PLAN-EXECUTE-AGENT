@@ -41,6 +41,25 @@ def _note_synthetic() -> None:
 
 _Q: Any = None
 _SOURCE: Any = None
+_TARGET_PID: int | None = None
+_HELD_MOUSE = False
+_HELD_BUTTON: int | None = None
+_HELD_POINT: tuple[float, float] | None = None
+_HELD_WINDOW_ID: int | None = None
+
+
+def set_target_pid(pid: int | None) -> None:
+    """Route background-mode input to one app process; None clears the target."""
+    global _TARGET_PID
+    _TARGET_PID = int(pid) if pid is not None else None
+
+
+def clear_target_pid() -> None:
+    set_target_pid(None)
+
+
+def get_target_pid() -> int | None:
+    return _TARGET_PID
 
 
 def _q():
@@ -73,7 +92,9 @@ def _post(event: Any) -> None:
     _note_synthetic()
 
 
-def _frontmost_pid() -> int | None:
+def _dest_pid() -> int | None:
+    if _TARGET_PID is not None:
+        return _TARGET_PID
     try:
         from Cocoa import NSWorkspace
         app = NSWorkspace.sharedWorkspace().frontmostApplication()
@@ -82,16 +103,87 @@ def _frontmost_pid() -> int | None:
         return None
 
 
+def _target_window_id(pid: int, x: float, y: float) -> int | None:
+    """Return the target app's visible normal window containing a point."""
+    try:
+        q = _q()
+        rows = q.CGWindowListCopyWindowInfo(
+            q.kCGWindowListOptionOnScreenOnly
+            | q.kCGWindowListExcludeDesktopElements,
+            q.kCGNullWindowID,
+        ) or []
+        for row in rows:
+            owner = row.get(q.kCGWindowOwnerPID)
+            layer = row.get(q.kCGWindowLayer, 0)
+            bounds = row.get(q.kCGWindowBounds) or {}
+            if int(owner or -1) != pid or int(layer or 0) != 0:
+                continue
+            left = float(bounds.get("X", 0))
+            top = float(bounds.get("Y", 0))
+            width = float(bounds.get("Width", 0))
+            height = float(bounds.get("Height", 0))
+            if left <= x < left + width and top <= y < top + height:
+                window_id = row.get(q.kCGWindowNumber)
+                return int(window_id) if window_id is not None else None
+    except Exception:
+        return None
+    return None
+
+
+def _post_mouse(event: Any) -> None:
+    """Post pointer events to the target process in background mode.
+
+    Process-targeted events bypass the window server's normal hit test, so
+    attach the target window number for AppKit routing and reject points that
+    are outside the target app's visible windows.
+    """
+    global _HELD_WINDOW_ID
+    q = _q()
+    if _TARGET_PID is None:
+        _post(event)
+        return
+    event_type = q.CGEventGetType(event)
+    window_id = None
+    mouse_types = {
+        q.kCGEventMouseMoved, q.kCGEventLeftMouseDown,
+        q.kCGEventLeftMouseUp, q.kCGEventLeftMouseDragged,
+        q.kCGEventRightMouseDown, q.kCGEventRightMouseUp,
+        q.kCGEventRightMouseDragged, q.kCGEventOtherMouseDown,
+        q.kCGEventOtherMouseUp, q.kCGEventOtherMouseDragged,
+    }
+    if event_type in mouse_types:
+        point = q.CGEventGetLocation(event)
+        window_id = _target_window_id(_TARGET_PID, point.x, point.y)
+        if window_id is None and event_type in {
+                q.kCGEventLeftMouseUp, q.kCGEventRightMouseUp,
+                q.kCGEventOtherMouseUp}:
+            window_id = _HELD_WINDOW_ID
+        if window_id is None:
+            raise ValueError("mouse point is outside the target app's visible windows")
+        # kCGMouseEventWindowUnderMousePointer and
+        # kCGMouseEventWindowUnderMousePointerThatCanHandleEvent.
+        q.CGEventSetIntegerValueField(event, 91, window_id)
+        q.CGEventSetIntegerValueField(event, 92, window_id)
+    q.CGEventPostToPid(_TARGET_PID, event)
+    _note_synthetic()
+    if event_type in {q.kCGEventLeftMouseDown, q.kCGEventRightMouseDown,
+                      q.kCGEventOtherMouseDown}:
+        _HELD_WINDOW_ID = window_id
+    elif event_type in {q.kCGEventLeftMouseUp, q.kCGEventRightMouseUp,
+                        q.kCGEventOtherMouseUp}:
+        _HELD_WINDOW_ID = None
+
+
 def _post_key(event: Any) -> None:
-    """Unmodified keyboard events → PostToPid(frontmost app).
+    """Post keyboard events to the target or foreground app.
 
     Observed live: keyboard events posted to kCGHIDEventTap silently vanish
     when the target app's key window doesn't match AX focus (TextEdit showed
     a focused AXTextArea yet 'b' never landed), while CGEventPostToPid
-    delivers reliably. Modified combos (cmd+space etc.) must stay on the
-    HID tap — system shortcuts are intercepted before app delivery."""
+    delivers reliably. Outside background mode modified combos still use the
+    HID tap so normal system shortcuts can reach macOS."""
     q = _q()
-    pid = _frontmost_pid()
+    pid = _dest_pid()
     if pid:
         q.CGEventPostToPid(pid, event)
     else:
@@ -103,6 +195,7 @@ def _post_key(event: Any) -> None:
 
 def _click_at(x: float, y: float, *, button: int | None = None,
               clicks: int = 1) -> None:
+    global _HELD_MOUSE, _HELD_BUTTON, _HELD_POINT
     q = _q()
     btn = button if button is not None else q.kCGMouseButtonLeft
     btn_down = (q.kCGEventRightMouseDown if btn == q.kCGMouseButtonRight
@@ -112,59 +205,92 @@ def _click_at(x: float, y: float, *, button: int | None = None,
     pt = q.CGPointMake(x, y)
     src = _source()
     # Hover first — some apps ignore clicks without a preceding move.
-    _post(q.CGEventCreateMouseEvent(src, q.kCGEventMouseMoved, pt, btn))
+    _post_mouse(q.CGEventCreateMouseEvent(src, q.kCGEventMouseMoved, pt, btn))
     time.sleep(0.05)
-    _post(q.CGEventCreateMouseEvent(src, btn_down, pt, btn))
-    if clicks == 2:
-        _post(q.CGEventCreateMouseEvent(src, btn_up, pt, btn))
-        time.sleep(0.06)
-        _post(q.CGEventCreateMouseEvent(src, btn_down, pt, btn))
-        _post(q.CGEventCreateMouseEvent(src, btn_up, pt, btn))
-    else:
-        _post(q.CGEventCreateMouseEvent(src, btn_up, pt, btn))
-
-
-_HELD_MOUSE = False
+    _post_mouse(q.CGEventCreateMouseEvent(src, btn_down, pt, btn))
+    _HELD_MOUSE = True
+    _HELD_BUTTON = btn
+    _HELD_POINT = (x, y)
+    try:
+        _release_mouse()
+        if clicks == 2:
+            time.sleep(0.06)
+            _post_mouse(q.CGEventCreateMouseEvent(src, btn_down, pt, btn))
+            _HELD_MOUSE = True
+            _HELD_BUTTON = btn
+            _HELD_POINT = (x, y)
+            _release_mouse()
+    finally:
+        if _HELD_MOUSE:
+            _release_mouse()
 
 
 def _drag(x1: float, y1: float, x2: float, y2: float) -> None:
+    global _HELD_MOUSE, _HELD_BUTTON, _HELD_POINT
     q = _q()
     src = _source()
     p1 = q.CGPointMake(x1, y1)
     p2 = q.CGPointMake(x2, y2)
-    _post(q.CGEventCreateMouseEvent(src, q.kCGEventMouseMoved, p1,
-                                    q.kCGMouseButtonLeft))
+    _post_mouse(q.CGEventCreateMouseEvent(src, q.kCGEventMouseMoved, p1,
+                                          q.kCGMouseButtonLeft))
     time.sleep(0.05)
-    _post(q.CGEventCreateMouseEvent(src, q.kCGEventLeftMouseDown, p1,
-                                    q.kCGMouseButtonLeft))
-    # Interpolated dragged events — some apps need the motion, not a jump.
-    steps = 8
-    for i in range(1, steps + 1):
-        t = i / steps
-        p = q.CGPointMake(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
-        _post(q.CGEventCreateMouseEvent(src, q.kCGEventLeftMouseDragged, p,
-                                        q.kCGMouseButtonLeft))
-        time.sleep(0.015)
-    _post(q.CGEventCreateMouseEvent(src, q.kCGEventLeftMouseUp, p2,
-                                    q.kCGMouseButtonLeft))
+    _post_mouse(q.CGEventCreateMouseEvent(src, q.kCGEventLeftMouseDown, p1,
+                                          q.kCGMouseButtonLeft))
+    _HELD_MOUSE = True
+    _HELD_BUTTON = q.kCGMouseButtonLeft
+    _HELD_POINT = (x1, y1)
+    try:
+        # Interpolated dragged events — some apps need the motion, not a jump.
+        steps = 8
+        for i in range(1, steps + 1):
+            t = i / steps
+            x, y = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+            p = q.CGPointMake(x, y)
+            _post_mouse(q.CGEventCreateMouseEvent(
+                src, q.kCGEventLeftMouseDragged, p, q.kCGMouseButtonLeft))
+            _HELD_POINT = (x, y)
+            time.sleep(0.015)
+    finally:
+        if _HELD_MOUSE:
+            _release_mouse()
 
 
 def _hold_mouse() -> None:
-    global _HELD_MOUSE
+    global _HELD_MOUSE, _HELD_BUTTON, _HELD_POINT
     q = _q()
-    _post(q.CGEventCreateMouseEvent(
+    point = q.CGEventGetLocation(None)
+    _post_mouse(q.CGEventCreateMouseEvent(
         _source(), q.kCGEventLeftMouseDown,
-        q.CGEventGetLocation(None), q.kCGMouseButtonLeft))
+        point, q.kCGMouseButtonLeft))
     _HELD_MOUSE = True
+    _HELD_BUTTON = q.kCGMouseButtonLeft
+    _HELD_POINT = (point.x, point.y)
 
 
 def _release_mouse() -> None:
-    global _HELD_MOUSE
+    global _HELD_MOUSE, _HELD_BUTTON, _HELD_POINT
     q = _q()
-    _post(q.CGEventCreateMouseEvent(
-        _source(), q.kCGEventLeftMouseUp,
-        q.CGEventGetLocation(None), q.kCGMouseButtonLeft))
+    button = _HELD_BUTTON if _HELD_BUTTON is not None else q.kCGMouseButtonLeft
+    if button == q.kCGMouseButtonRight:
+        up_type = q.kCGEventRightMouseUp
+    elif button == q.kCGMouseButtonCenter:
+        up_type = q.kCGEventOtherMouseUp
+    else:
+        up_type = q.kCGEventLeftMouseUp
+    point = _HELD_POINT or q.CGEventGetLocation(None)
+    _post_mouse(q.CGEventCreateMouseEvent(
+        _source(), up_type, q.CGPointMake(*point), button))
     _HELD_MOUSE = False
+    _HELD_BUTTON = None
+    _HELD_POINT = None
+
+
+def release_all() -> bool:
+    """Best-effort release of agent-held input during loop cleanup."""
+    if not _HELD_MOUSE:
+        return False
+    _release_mouse()
+    return True
 
 
 # -- key helpers -------------------------------------------------------------
@@ -213,7 +339,7 @@ def _press_key(name: str, flags: int) -> bool:
     if flags:
         q.CGEventSetFlags(down, flags)
         q.CGEventSetFlags(up, flags)
-    post = _post if flags else _post_key
+    post = _post_key if not flags or _TARGET_PID is not None else _post
     try:
         post(down)
     except Exception:
@@ -277,39 +403,43 @@ def _coords_sane(x: float, y: float) -> bool:
     return abs(x) <= _MAX_COORD and abs(y) <= _MAX_COORD
 
 
-def _open_app(name: str) -> tuple[bool, str]:
+def _open_app(name: str, *, background: bool | None = None) -> tuple[bool, str]:
     """Launch or focus an app by name via NSWorkspace; activate it.
 
     Re-opening the already-frontmost app is a semantic no-op: fail fast so
     the planner replans instead of spamming `open` (observed live: 7
     consecutive `open "TextEdit"` steps)."""
     import subprocess
+    background = _TARGET_PID is not None if background is None else background
     try:
         from . import ax_tree
-        front = (ax_tree.get_focused_app() or "").lower().replace(" ", "")
-        want = name.lower().removesuffix(".app").replace(" ", "")
-        if front and (front == want or want in front or front in want):
+        front = ax_tree.app_name_key(ax_tree.get_focused_app())
+        want = ax_tree.app_name_key(name)
+        if not background and front and (front == want or want in front or front in want):
             return False, (f'open "{name}" — already frontmost, '
+                           "nothing to do")
+        if background and ax_tree.pid_for_app(name) is not None:
+            return False, (f'open "{name}" — already running, '
                            "nothing to do")
     except Exception:  # noqa: BLE001 — frontmost check is best-effort
         pass
-    proc = subprocess.run(
-        ["open", "-a", name], capture_output=True, text=True, timeout=10)
+    cmd = ["open", "-g", "-a", name] if background else ["open", "-a", name]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     if proc.returncode != 0:
         # 'open -a' wants the app name without .app; retry bare + bundle path
-        proc = subprocess.run(
-            ["open", name], capture_output=True, text=True, timeout=10)
+        fallback = ["open", "-g", name] if background else ["open", name]
+        proc = subprocess.run(fallback, capture_output=True, text=True, timeout=10)
         if proc.returncode != 0:
             return False, f"open failed: {(proc.stderr or proc.stdout).strip()[:120]}"
-    try:
-        from ApplicationServices import AXUIElementCreateApplication  # noqa: F401
-        import subprocess as sp
-        sp.run(["osascript", "-e",
-                f'tell application "{name}" to activate'],
-               capture_output=True, timeout=5)
-    except Exception:
-        pass
-    return True, f'open "{name}"'
+    if not background:
+        try:
+            import subprocess as sp
+            sp.run(["osascript", "-e",
+                    f'tell application "{name}" to activate'],
+                   capture_output=True, timeout=5)
+        except Exception:
+            pass
+    return True, f'open "{name}"' + (" in background" if background else "")
 
 
 def precondition_ok(cmd: Command, tree: list) -> tuple[bool, str]:
@@ -439,7 +569,7 @@ def execute(cmd: Command, tree: list) -> tuple[bool, str]:
             q = _q()
             ev = q.CGEventCreateScrollWheelEvent(
                 _source(), q.kCGScrollEventUnitLine, 2, dy, dx)
-            _post(ev)
+            _post_mouse(ev)
             return True, f"scrolled dx={dx:.0f} dy={dy:.0f}"
 
         if name == "wait":

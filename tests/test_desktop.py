@@ -7,6 +7,8 @@ which sleeps)."""
 import json
 import os
 import sys
+import importlib.util
+import types
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.desktop import (capture, decide, instant, notes, planner,  # noqa: E402
                          safety, tasks)
 from src.desktop.decide import Question  # noqa: E402
+
+HAS_MAC_AX = (sys.platform == "darwin"
+              and importlib.util.find_spec("ApplicationServices") is not None)
+
+
+def _install_ax_stubs(monkeypatch):
+    application_services = types.ModuleType("ApplicationServices")
+    for name in (
+        "AXUIElementCopyAttributeValue", "AXUIElementCreateApplication",
+        "AXUIElementPerformAction", "AXValueGetValue",
+    ):
+        setattr(application_services, name, lambda *args: None)
+    application_services.AXIsProcessTrusted = lambda: True
+    application_services.kAXErrorSuccess = 0
+    application_services.kAXValueCGPointType = 1
+    application_services.kAXValueCGSizeType = 2
+    cocoa = types.ModuleType("Cocoa")
+
+    class Workspace:
+        @classmethod
+        def sharedWorkspace(cls):
+            return cls()
+
+        def frontmostApplication(self):
+            return None
+
+        def runningApplications(self):
+            return []
+
+    cocoa.NSWorkspace = Workspace
+    monkeypatch.setitem(sys.modules, "ApplicationServices", application_services)
+    monkeypatch.setitem(sys.modules, "Cocoa", cocoa)
 
 
 # ---------------------------------------------------------------- commands
@@ -81,6 +115,75 @@ def test_classify_risky_keys():
         safety.Risk.LOW
 
 
+@pytest.mark.parametrize("line", [
+    "key cmd+space", "key cmd+option+space", "key cmd+tab",
+    "key cmd+shift+tab", "key command+opt+space",
+])
+def test_global_shortcuts_are_detected(line):
+    assert safety.is_global_shortcut(safety.parse_command(line))
+
+
+@pytest.mark.parametrize("line", [
+    "key cmd+n", "key return", "key cmd+s", "type cmd+space",
+])
+def test_app_shortcuts_are_not_global(line):
+    assert not safety.is_global_shortcut(safety.parse_command(line))
+
+
+def test_background_mouse_event_targets_pid_and_window(monkeypatch):
+    from types import SimpleNamespace
+    from src.desktop import act
+
+    fields = []
+    posted = []
+    q = SimpleNamespace(
+        kCGEventMouseMoved=5, kCGEventLeftMouseDown=1,
+        kCGEventLeftMouseUp=2, kCGEventLeftMouseDragged=6,
+        kCGEventRightMouseDown=3, kCGEventRightMouseUp=4,
+        kCGEventRightMouseDragged=7, kCGEventOtherMouseDown=25,
+        kCGEventOtherMouseUp=26, kCGEventOtherMouseDragged=27,
+        CGEventGetType=lambda event: 5,
+        CGEventGetLocation=lambda event: SimpleNamespace(x=10, y=20),
+        CGEventSetIntegerValueField=lambda event, field, value:
+            fields.append((field, value)),
+        CGEventPostToPid=lambda pid, event: posted.append((pid, event)),
+    )
+    event = object()
+    monkeypatch.setattr(act, "_Q", q)
+    monkeypatch.setattr(act, "_TARGET_PID", 42)
+    monkeypatch.setattr(act, "_target_window_id", lambda pid, x, y: 777)
+    monkeypatch.setattr(act, "_note_synthetic", lambda: None)
+
+    act._post_mouse(event)
+
+    assert posted == [(42, event)]
+    assert fields == [(91, 777), (92, 777)]
+
+
+def test_background_mouse_event_rejects_points_outside_target(monkeypatch):
+    from types import SimpleNamespace
+    from src.desktop import act
+
+    q = SimpleNamespace(
+        kCGEventMouseMoved=5, kCGEventLeftMouseDown=1,
+        kCGEventLeftMouseUp=2, kCGEventLeftMouseDragged=6,
+        kCGEventRightMouseDown=3, kCGEventRightMouseUp=4,
+        kCGEventRightMouseDragged=7, kCGEventOtherMouseDown=25,
+        kCGEventOtherMouseUp=26, kCGEventOtherMouseDragged=27,
+        CGEventGetType=lambda event: 5,
+        CGEventGetLocation=lambda event: SimpleNamespace(x=10, y=20),
+        CGEventSetIntegerValueField=lambda *args: None,
+        CGEventPostToPid=lambda *args: pytest.fail("unexpected post"),
+    )
+    monkeypatch.setattr(act, "_Q", q)
+    monkeypatch.setattr(act, "_TARGET_PID", 42)
+    monkeypatch.setattr(act, "_target_window_id", lambda pid, x, y: None)
+    monkeypatch.setattr(act, "_note_synthetic", lambda: None)
+
+    with pytest.raises(ValueError, match="outside the target app"):
+        act._post_mouse(object())
+
+
 def test_classify_malformed_blocked():
     assert safety.classify(safety.parse_command("click_xy")) is \
         safety.Risk.BLOCKED
@@ -119,6 +222,8 @@ def test_instant_match(text, expected_first):
     "open the settings and turn on dark mode",
     "send an email to bob",
     "book a flight to paris",
+    "type the word cherry into the textedit document",
+    "type hello in notes",
     "",
 ])
 def test_instant_rejects_tasks(text):
@@ -177,6 +282,48 @@ def test_fake_planner(tmp_path, monkeypatch):
     assert "done" in out
 
 
+def test_background_prompt_names_and_limits_target():
+    prompt = planner._build_prompt(
+        "type a note", [], '[0] AXTextArea "Body"', 1,
+        background_app="TextEdit")
+    assert "You control only 'TextEdit'" in prompt
+    assert "do not click outside this app's windows" in prompt.lower()
+    assert "key cmd+space" in prompt
+    assert "rest of that planner turn is skipped" in prompt
+
+
+def test_background_app_resolution_is_shared_and_normalized(monkeypatch):
+    if not HAS_MAC_AX:
+        _install_ax_stubs(monkeypatch)
+    from src.desktop import ax_tree
+
+    seen = []
+    pids = iter([None, 123])
+    monkeypatch.setattr(ax_tree, "pid_for_app", lambda name: next(pids))
+    pid = ax_tree.resolve_background_pid(
+        "Visual Studio Code.app", lambda name: seen.append(name), timeout=0.2)
+
+    assert pid == 123
+    assert seen == ["Visual Studio Code.app"]
+    assert ax_tree.same_app_name("Visual Studio Code.app", "visualstudiocode")
+
+
+@pytest.mark.skipif(not HAS_MAC_AX,
+                    reason="desktop agent requires macOS AX frameworks")
+def test_pid_scoped_ax_smoke_for_textedit():
+    from src.desktop import ax_tree
+    from ApplicationServices import AXIsProcessTrusted
+
+    pid = ax_tree.pid_for_app("TextEdit")
+    if pid is None:
+        pytest.skip("TextEdit is not running")
+    if not AXIsProcessTrusted():
+        pytest.skip("Accessibility permission is not granted")
+    tree = ax_tree.get_ax_tree(pid=pid)
+    assert isinstance(tree, list)
+    assert all(el.pid == pid for el in tree)
+
+
 def test_valid_line_re_new_verbs():
     for line in ["open Safari", "double_el 3", "right_xy 1 2",
                  "drag 0 0 1 1", "hold mouse", "release mouse"]:
@@ -217,8 +364,8 @@ def test_set_frame_source(tmp_path):
 
 # --------------------------------------------------------------------- e2e
 
-@pytest.mark.skipif(sys.platform != "darwin",
-                    reason="desktop agent requires macOS frameworks")
+@pytest.mark.skipif(not HAS_MAC_AX,
+                    reason="desktop agent requires macOS AX frameworks")
 def test_run_task_fake_e2e(tmp_path, monkeypatch):
     """Full loop with replay frames + fake planner/decider → status=done.
     Planner emits only `wait` (sleeps, no UI events) + `done`."""
@@ -244,3 +391,73 @@ def test_run_task_fake_e2e(tmp_path, monkeypatch):
     assert result["status"] == "done"
     assert result["steps"] >= 1
     assert any("done" in h for h in result["history"])
+
+
+def test_background_global_shortcut_refuses_rest_of_turn(tmp_path, monkeypatch):
+    """Background mode refuses a system shortcut before later input runs."""
+    if not HAS_MAC_AX:
+        # Import the loop with minimal AX/Cocoa stubs so its background policy
+        # can be tested on a headless host; the test never calls live AX APIs.
+        _install_ax_stubs(monkeypatch)
+
+    from src.desktop import brain
+
+    class Monitor:
+        available = False
+        user_active = False
+        stop_requested = False
+
+        def start(self):
+            pass
+
+        def clear_stop(self):
+            pass
+
+        def wait_if_paused(self, timeout=0.2):
+            pass
+
+        def stop(self):
+            pass
+
+    class Act:
+        executed = []
+
+        def set_synthetic_hook(self, fn):
+            pass
+
+        def clear_target_pid(self):
+            pass
+
+        def release_all(self):
+            return False
+
+        def execute(self, cmd, tree):
+            self.executed.append(cmd.raw)
+            return True, "executed"
+
+    fake_act = Act()
+    monkeypatch.setattr(brain, "InputMonitor", Monitor)
+    monkeypatch.setattr(brain, "_load_act", lambda: fake_act)
+    monkeypatch.setattr(brain.ax_tree, "get_ax_tree", lambda **kwargs: [])
+    monkeypatch.setattr(brain.ax_tree, "focused_element_info",
+                        lambda **kwargs: None)
+    plan = tmp_path / "background-plan.txt"
+    plan.write_text(
+        "EXPECTED: type into TextEdit\nkey cmd+space\ntype should-not-land\n")
+    monkeypatch.setenv("DESKTOP_PLANNER_FAKE", str(plan))
+
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    _make_jpegs(frames, n=1)
+    capture.set_frame_source(capture.ReplaySource(str(frames)))
+    try:
+        result = brain.run_task(
+            "type into TextEdit", max_steps=1,
+            work_dir=str(tmp_path / "work"), background_app="TextEdit")
+    finally:
+        capture.set_frame_source(None)
+
+    assert any("refused: background mode (system shortcut)" in h
+               for h in result["history"])
+    assert not any("should-not-land" in h for h in result["history"])
+    assert fake_act.executed == []

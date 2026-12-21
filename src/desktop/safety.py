@@ -49,6 +49,30 @@ _RISKY_KEYS = {
 }
 _RISKY_KEY_CANON = {_canonical_key(k) for k in _RISKY_KEYS}
 
+# macOS shortcuts intercepted by the system rather than the focused app.
+GLOBAL_COMBOS = {
+    _canonical_key("cmd+space"),
+    _canonical_key("cmd+option+space"),
+    _canonical_key("cmd+tab"),
+    _canonical_key("cmd+shift+tab"),
+}
+
+
+def is_global_shortcut(cmd: Command | str) -> bool:
+    """Return whether a key command is a macOS system-wide shortcut."""
+    if isinstance(cmd, str):
+        parsed = parse_command(cmd)
+        combo = "+".join(parsed.args) if parsed and parsed.name == "key" else cmd
+    elif cmd.name == "key" and cmd.args:
+        combo = "+".join(cmd.args)
+    else:
+        return False
+    aliases = {"command": "cmd", "opt": "option", "alt": "option"}
+    parts = [aliases.get(part.lower(), part.lower())
+             for part in re.split(r"[+\-\s]+", combo)
+             if part]
+    return _canonical_key("+".join(parts)) in GLOBAL_COMBOS
+
 # Keys that navigate / submit / dismiss → can change layout.
 _NAV_KEYS = {
     "return", "enter", "tab", "shift+tab", "esc", "escape", "space",
@@ -157,7 +181,7 @@ def _resolve_element_ref(cmd: Command, ax_tree):
     return None
 
 
-def classify(cmd: Command, ax_tree=None) -> Risk:
+def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
     """Classify a parsed command's risk.
 
     - NEEDS_APPROVAL: click_el whose target (raw ref or resolved AX title/role)
@@ -235,7 +259,7 @@ def classify(cmd: Command, ax_tree=None) -> Risk:
         # UI element, not the AXRole string.
         try:
             from .ax_tree import focused_element_info
-            info = focused_element_info()
+            info = focused_element_info(pid=pid)
         except Exception:
             info = None
         if info:

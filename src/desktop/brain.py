@@ -78,7 +78,21 @@ def _settle(frame, work_dir: str, timeout: float = 1.5):
     return latest
 
 
-def _type_landed(cmd: Command) -> bool | None:
+def _settle_ax(pre_hash: str, pid: int, timeout: float = 1.5) -> bool:
+    """Wait for the target app's AX snapshot to respond to an action."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            tree = ax_tree.get_ax_tree(pid=pid)
+            if ax_tree.snapshot_hash(tree) != pre_hash:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.2)
+    return False
+
+
+def _type_landed(cmd: Command, pid: int | None = None) -> bool | None:
     """Post-type verification via AX: does the typed text appear in a text
     element's value? True=confirmed, False=text fields exist but snippet
     absent, None=inconclusive (no AX text fields / AX unavailable)."""
@@ -86,7 +100,7 @@ def _type_landed(cmd: Command) -> bool | None:
     if not snippet:
         return None
     try:
-        tree = ax_tree.get_ax_tree()
+        tree = ax_tree.get_ax_tree(pid=pid)
     except Exception:  # noqa: BLE001
         return None
     text_roles = {"AXTextArea", "AXTextField", "AXSearchField",
@@ -153,7 +167,8 @@ def _ask_human(prompt: str) -> str:
 
 
 def run_task(goal: str, *, dry_run: bool = False,
-             max_steps: int = 25, work_dir: str | None = None) -> dict:
+             max_steps: int = 25, work_dir: str | None = None,
+             background_app: str | None = None) -> dict:
     """Run the agent loop. Returns a status dict; never raises."""
     work_dir = work_dir or tempfile.mkdtemp(prefix="desktop-agent-")
     history: list[str] = []
@@ -169,6 +184,8 @@ def run_task(goal: str, *, dry_run: bool = False,
     repeat_blocked = 0
     replans = 0
     MAX_REPLANS = 3
+    background = bool(background_app)
+    target_pid: int | None = None
 
     monitor = InputMonitor()
     monitor.start()
@@ -191,21 +208,48 @@ def run_task(goal: str, *, dry_run: bool = False,
         _log("input monitor unavailable (no Accessibility permission?) — "
              "pause-on-input disabled")
 
+    if act is not None and background:
+        try:
+            act.clear_target_pid()
+        except Exception:  # noqa: BLE001
+            pass
+        if capture.is_replay():
+            # Replay has no live target process. Keep background policy and
+            # refusal behavior, while allowing deterministic headless tests.
+            _log("background target resolution skipped during replay")
+        else:
+            target_pid = ax_tree.resolve_background_pid(
+                background_app,
+                lambda name: act._open_app(name, background=True))
+            if target_pid is not None:
+                act.set_target_pid(target_pid)
+                _log(f'background target "{background_app}" pid={target_pid}')
+
     try:
         if act is None and not dry_run:
             _hist(history, "act.py unavailable — cannot execute commands")
             return {"status": "aborted", "steps": steps, "history": history}
+        if background and not capture.is_replay() and target_pid is None:
+            _hist(history, f'background target unavailable: "{background_app}"')
+            return {"status": "needs_user", "steps": steps, "history": history}
 
         while steps < max_steps and status is None:
             # -- pause-on-input gate (not counted as a step) ---------------
-            monitor.wait_if_paused(0.2)
-            _wait_for_user(monitor)
-            if monitor.user_active:
-                continue
+            if not background:
+                monitor.wait_if_paused(0.2)
+                _wait_for_user(monitor)
+                if monitor.user_active:
+                    continue
             if monitor.stop_requested:
                 _hist(history, f"step{steps + 1} emergency stop key pressed")
                 _log("emergency stop requested")
                 status = "stopped"
+                break
+
+            if (background and target_pid is not None
+                    and ax_tree.pid_for_app(background_app) != target_pid):
+                _hist(history, f'background target exited or changed: "{background_app}"')
+                status = "needs_user"
                 break
 
             steps += 1
@@ -221,10 +265,11 @@ def run_task(goal: str, *, dry_run: bool = False,
                     status = "stuck"
                 continue
             try:
-                tree = ax_tree.get_ax_tree()
+                tree = ax_tree.get_ax_tree(pid=target_pid if background else None)
                 ax_text = ax_tree.element_summary(tree)
                 pre_hash = ax_tree.snapshot_hash(tree)
-                pre_focus = ax_tree.focused_element_info()
+                pre_focus = ax_tree.focused_element_info(
+                    pid=target_pid if background else None)
             except Exception as e:  # noqa: BLE001
                 tree, ax_text, pre_hash = [], "", ""
                 pre_focus = None
@@ -232,13 +277,15 @@ def run_task(goal: str, *, dry_run: bool = False,
 
             # -- planner ---------------------------------------------------
             try:
-                app_note = notes.note_for_app(ax_tree.get_focused_app())
+                app_name = background_app if background else ax_tree.get_focused_app()
+                app_note = notes.note_for_app(app_name)
             except Exception:  # noqa: BLE001
                 app_note = None
             try:
                 raw = planner.plan_next(goal, history, ax_text, frame.path,
-                                        step, cursor=_cursor_pos(),
-                                        app_note=app_note)
+                                        step, cursor=(None if background else _cursor_pos()),
+                                        app_note=app_note,
+                                        background_app=background_app if background else None)
             except PlannerExhausted as e:
                 _hist(history, f"step{step} planner exhausted: {e}")
                 status = "stuck"
@@ -257,8 +304,13 @@ def run_task(goal: str, *, dry_run: bool = False,
             if (not dry_run and not capture.is_replay()
                     and replans < MAX_REPLANS):
                 try:
-                    mid = capture.capture_frame(work_dir)
-                    if capture.frames_differ(frame, mid):
+                    if background:
+                        mid_tree = ax_tree.get_ax_tree(pid=target_pid)
+                        state_changed = ax_tree.snapshot_hash(mid_tree) != pre_hash
+                    else:
+                        mid = capture.capture_frame(work_dir)
+                        state_changed = capture.frames_differ(frame, mid)
+                    if state_changed:
                         replans += 1
                         _hist(history, f"step{step} screen changed during "
                                       "planning — replanning on fresh frame")
@@ -283,6 +335,11 @@ def run_task(goal: str, *, dry_run: bool = False,
             repeat_blocked = 0
             i = 0
             while i < len(cmds):
+                if monitor.stop_requested:
+                    _hist(history, f"step{step} emergency stop key pressed")
+                    _log("emergency stop requested")
+                    status = "stopped"
+                    break
                 cmd = cmds[i]
                 i += 1
 
@@ -310,6 +367,22 @@ def run_task(goal: str, *, dry_run: bool = False,
                     _hist(history, f"step{step} batch cap ({MAX_ACTIONS_PER_BATCH})")
                     break
 
+                if background and safety.is_global_shortcut(cmd):
+                    _hist(history, f"step{step} {cmd.raw} → refused: "
+                                  "background mode (system shortcut)")
+                    _log(f"step {step} refused system shortcut: {cmd.raw}")
+                    batch_failed = True
+                    break  # refuse the remainder of this planner turn
+
+                if (background and cmd.name == "open" and cmd.args
+                        and not ax_tree.same_app_name(
+                            cmd.args[0].strip('"').strip("'"), background_app)):
+                    _hist(history, f"step{step} {cmd.raw} → refused: "
+                                  "background mode only allows the target app")
+                    _log(f"step {step} refused non-target app open: {cmd.raw}")
+                    batch_failed = True
+                    break
+
                 # repeated-step guard: skip a mutating command that would
                 # start a third identical run of the previous step's actions
                 if cmd.name in _REPEATABLE:
@@ -322,14 +395,16 @@ def run_task(goal: str, *, dry_run: bool = False,
                         repeat_blocked += 1
                         continue
 
-                monitor.wait_if_paused(0.2)
+                if not background:
+                    monitor.wait_if_paused(0.2)
 
                 # precondition recheck against CURRENT AX state — the tree
                 # captured at step start may be stale after prior actions.
                 fresh_tree = tree
                 if act is not None:
                     try:
-                        fresh_tree = ax_tree.get_ax_tree()
+                        fresh_tree = ax_tree.get_ax_tree(
+                            pid=target_pid if background else None)
                     except Exception:  # noqa: BLE001
                         pass
                     try:
@@ -343,7 +418,9 @@ def run_task(goal: str, *, dry_run: bool = False,
                         batch_failed = True
                         break  # abort batch → next planner call
 
-                risk = safety.classify(cmd, fresh_tree if act is not None else tree)
+                risk = safety.classify(
+                    cmd, fresh_tree if act is not None else tree,
+                    pid=target_pid if background else None)
                 if risk is Risk.BLOCKED:
                     _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
                     _log(f"step {step} blocked: {cmd.raw}")
@@ -379,7 +456,8 @@ def run_task(goal: str, *, dry_run: bool = False,
                 # the AX tree before claiming ok.
                 if ok and cmd.name == "type":
                     time.sleep(0.15)
-                    landed = _type_landed(cmd)
+                    landed = _type_landed(
+                        cmd, pid=target_pid if background else None)
                     if landed is False:
                         ok = False
                         obs = ("type unverified: text not found in AX tree")
@@ -393,6 +471,10 @@ def run_task(goal: str, *, dry_run: bool = False,
                                 "double_xy", "right_el", "right_xy", "drag"):
                     click_executed = True
                 if not ok:
+                    if (background and target_pid is not None
+                            and ax_tree.pid_for_app(background_app) != target_pid):
+                        _hist(history, f'background target exited or changed: "{background_app}"')
+                        status = "needs_user"
                     batch_failed = True
                     break  # batch incomplete → planner replans
                 if safety.is_layout_changing(cmd):
@@ -412,20 +494,31 @@ def run_task(goal: str, *, dry_run: bool = False,
             post_hash = ""
             if executed and not dry_run:
                 try:
-                    post = _settle(frame, work_dir)
-                    latest_frame = post
-                    moved = capture.frames_differ(frame, post)
-                    # A click into a text field legitimately changes ~no
-                    # pixels — count AX tree/focus movement as a response
-                    # too, or every field-focus click looks like an anomaly.
-                    try:
-                        post_tree = ax_tree.get_ax_tree()
+                    if background:
+                        ax_responded = _settle_ax(pre_hash, target_pid)
+                        try:
+                            latest_frame = capture.capture_frame(work_dir)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        post_tree = ax_tree.get_ax_tree(pid=target_pid)
                         post_hash = ax_tree.snapshot_hash(post_tree)
-                        responded = (moved or post_hash != pre_hash
-                                     or ax_tree.focused_element_info()
-                                     != pre_focus)
-                    except Exception:  # noqa: BLE001
-                        responded = moved
+                        moved = post_hash != pre_hash
+                        responded = ax_responded or moved
+                    else:
+                        post = _settle(frame, work_dir)
+                        latest_frame = post
+                        moved = capture.frames_differ(frame, post)
+                        # A click into a text field legitimately changes ~no
+                        # pixels — count AX tree/focus movement as a response
+                        # too, or every field-focus click looks anomalous.
+                        try:
+                            post_tree = ax_tree.get_ax_tree()
+                            post_hash = ax_tree.snapshot_hash(post_tree)
+                            responded = (moved or post_hash != pre_hash
+                                         or ax_tree.focused_element_info()
+                                         != pre_focus)
+                        except Exception:  # noqa: BLE001
+                            responded = moved
                     anomaly = click_executed and not responded
                 except Exception:  # noqa: BLE001
                     anomaly = False
@@ -437,7 +530,8 @@ def run_task(goal: str, *, dry_run: bool = False,
             if done_emitted or anomaly or ask_emitted:
                 if not post_tree and not dry_run:
                     try:
-                        post_tree = ax_tree.get_ax_tree()
+                        post_tree = ax_tree.get_ax_tree(
+                            pid=target_pid if background else None)
                         post_hash = ax_tree.snapshot_hash(post_tree)
                     except Exception:  # noqa: BLE001
                         post_tree, post_hash = [], ""
@@ -517,7 +611,8 @@ def run_task(goal: str, *, dry_run: bool = False,
             if (status is None and executed and not dry_run
                     and not done_emitted and not ask_emitted):
                 try:
-                    post_tree = ax_tree.get_ax_tree()
+                    post_tree = ax_tree.get_ax_tree(
+                        pid=target_pid if background else None)
                 except Exception:  # noqa: BLE001
                     post_tree = []
                 try:
@@ -583,6 +678,17 @@ def run_task(goal: str, *, dry_run: bool = False,
         _hist(history, f"fatal: {type(e).__name__}: {e}")
         return {"status": "aborted", "steps": steps, "history": history}
     finally:
+        if act is not None:
+            try:
+                if act.release_all():
+                    _log("released held mouse button during cleanup")
+            except Exception as e:  # noqa: BLE001
+                _log(f"best-effort input release failed: {e}")
+            if background:
+                try:
+                    act.clear_target_pid()
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             monitor.stop()
         except Exception:  # noqa: BLE001

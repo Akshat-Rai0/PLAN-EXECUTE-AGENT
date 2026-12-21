@@ -39,9 +39,17 @@ def match_instant(text: str) -> list[str] | None:
         return [f"key {m.group(1).strip()}"]
 
     m = re.fullmatch(r"type\s+[\"']?(.+?)[\"']?$", t)
-    if m and len(m.group(1)) <= 200:
-        # parse_command keeps the whole remainder as one arg — no quotes.
-        return [f"type {m.group(1).strip()}"]
+    if m:
+        typed = m.group(1).strip()
+        # Reject task phrases ("type X into the document", "type hello in
+        # Notes"): they describe a target, not literal text. Observed live:
+        # the whole goal was typed verbatim into the focused app.
+        if (len(typed) <= 200
+                and not re.search(r"\b(into|inside|onto|in\s+the|document|"
+                                  r"app|application|window|field|box|notes|"
+                                  r"textedit|safari|chrome)\b", typed)):
+            # parse_command keeps the whole remainder as one arg — no quotes.
+            return [f"type {typed}"]
 
     m = re.fullmatch(r"scroll\s+(up|down|left|right)(?:\s+(\d+))?", t)
     if m:

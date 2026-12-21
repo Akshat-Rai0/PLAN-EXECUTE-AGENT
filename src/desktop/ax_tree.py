@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from ApplicationServices import (
     AXIsProcessTrusted,
@@ -113,16 +114,96 @@ def get_focused_app() -> str:
         return ""
 
 
-def get_ax_tree(max_nodes: int = 80) -> list[AXElement]:
+def app_name_key(name: str) -> str:
+    return "".join(name.lower().removesuffix(".app").split())
+
+
+def same_app_name(left: str, right: str) -> bool:
+    return app_name_key(left) == app_name_key(right)
+
+
+def pid_for_app(name: str) -> int | None:
+    """Find a running app's pid by localized name, ignoring spaces/case."""
+    want = app_name_key(name.strip())
+    if not want:
+        return None
+    try:
+        matches = []
+        for app in NSWorkspace.sharedWorkspace().runningApplications():
+            localized = app.localizedName() or ""
+            if app_name_key(localized) == want:
+                pid = app.processIdentifier()
+                # processIdentifier() returns -1 for apps that are registered
+                # but not fully launched — treat as absent, not a target.
+                if pid and pid > 0:
+                    matches.append(int(pid))
+        if matches:
+            return matches[0]
+    except Exception:
+        pass
+    return _pgrep_pid(name)
+
+
+def _pgrep_pid(name: str) -> int | None:
+    """Fallback when NSWorkspace reports processIdentifier -1 (seen live for
+    TextEdit launched via `open -g`): pgrep matches the process name."""
+    import subprocess
+    candidates = [name.strip(),
+                  name.strip().removesuffix(".app")]
+    for candidate in dict.fromkeys(candidates):
+        if not candidate:
+            continue
+        try:
+            out = subprocess.run(
+                ["pgrep", "-x", candidate], capture_output=True,
+                text=True, timeout=5).stdout.split()
+        except Exception:
+            continue
+        for tok in out:
+            try:
+                pid = int(tok)
+            except ValueError:
+                continue
+            if pid > 0:
+                return pid
+    return None
+
+
+def resolve_background_pid(
+    name: str,
+    launch: Callable[[str], object],
+    *,
+    timeout: float = 5.0,
+) -> int | None:
+    """Find a running app or launch it, then wait briefly for its pid."""
+    pid = pid_for_app(name)
+    if pid is not None:
+        return pid
+    try:
+        launch(name)
+    except Exception:
+        return None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pid = pid_for_app(name)
+        if pid is not None:
+            return pid
+        time.sleep(0.1)
+    return None
+
+
+def get_ax_tree(max_nodes: int = 80,
+                pid: int | None = None) -> list[AXElement]:
     if not AXIsProcessTrusted():
         return []
-    app = NSWorkspace.sharedWorkspace().frontmostApplication()
-    if app is None:
-        return []
-    try:
-        pid = app.processIdentifier()
-    except Exception:
-        return []
+    if pid is None:
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return []
+        try:
+            pid = app.processIdentifier()
+        except Exception:
+            return []
     app_el = AXUIElementCreateApplication(pid)
 
     roots = []
@@ -183,8 +264,8 @@ def get_ax_tree(max_nodes: int = 80) -> list[AXElement]:
     return out
 
 
-def focused_element_info() -> dict | None:
-    """Role/subrole/title of the focused UI element in the frontmost app.
+def focused_element_info(pid: int | None = None) -> dict | None:
+    """Role/subrole/title of the focused UI element in an app.
 
     Used by safety.py to detect typing into secure (password) fields —
     the subrole 'AXSecureTextField' is the reliable signal, not the role.
@@ -192,13 +273,14 @@ def focused_element_info() -> dict | None:
     """
     if not AXIsProcessTrusted():
         return None
-    app = NSWorkspace.sharedWorkspace().frontmostApplication()
-    if app is None:
-        return None
-    try:
-        pid = app.processIdentifier()
-    except Exception:
-        return None
+    if pid is None:
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return None
+        try:
+            pid = app.processIdentifier()
+        except Exception:
+            return None
     app_el = AXUIElementCreateApplication(pid)
     focused, _ = _ax(app_el, "AXFocusedUIElement")
     if focused is None:

@@ -108,6 +108,17 @@ def _check_providers() -> None:
         s.strip() for s in dchain.split(",") if s.strip()))
 
 
+def _resolve_background_target(name: str) -> int | None:
+    """Resolve or launch the requested app without activating it."""
+    from . import act, ax_tree
+    act.clear_target_pid()
+    pid = ax_tree.resolve_background_pid(
+        name, lambda app: act._open_app(app, background=True))
+    if pid is not None:
+        act.set_target_pid(pid)
+    return pid
+
+
 def doctor() -> int:
     """Permission/config preflight. No agent run, no LLM calls."""
     print("== desktop-agent doctor ==")
@@ -146,19 +157,46 @@ def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
     if not cmds:
         return None
     print(f"[main] instant command: {'; '.join(c.raw for c in cmds)}")
-    if args.dry_run:
-        for c in cmds:
-            print(f"  would run: {c.raw} "
-                  f"(risk={safety.classify(c).value})")
-        return 0
     try:
         from . import act
     except Exception as e:  # noqa: BLE001
         _log(f"act unavailable: {e}")
         return 1
+    target_pid = act.get_target_pid() if args.background else None
+    if args.background:
+        from . import ax_tree
+    else:
+        ax_tree = None
+    if args.dry_run:
+        for c in cmds:
+            if args.background and safety.is_global_shortcut(c):
+                print(f"  would refuse: {c.raw} "
+                      "(background mode system shortcut)")
+                break
+            if (args.background and c.name == "open" and c.args
+                    and not ax_tree.same_app_name(
+                        c.args[0].strip('"').strip("'"), args.background)):
+                print(f"  would refuse: {c.raw} "
+                      "(background mode only allows the target app)")
+                break
+            print(f"  would run: {c.raw} "
+                  f"(risk={safety.classify(c, pid=target_pid).value})")
+        return 0
     ok_all = True
     for c in cmds:
-        risk = safety.classify(c)
+        if args.background and safety.is_global_shortcut(c):
+            print(f"  refused: {c.raw} "
+                  "(background mode system shortcut)")
+            ok_all = False
+            break
+        if (args.background and c.name == "open" and c.args
+                and not ax_tree.same_app_name(
+                    c.args[0].strip('"').strip("'"), args.background)):
+            print(f"  refused: {c.raw} "
+                  "(background mode only allows the target app)")
+            ok_all = False
+            break
+        risk = safety.classify(c, pid=target_pid)
         if risk is safety.Risk.BLOCKED:
             print(f"  BLOCKED: {c.raw}")
             ok_all = False
@@ -185,6 +223,9 @@ def _parser() -> argparse.ArgumentParser:
                    help="maximum planner steps (default: 25)")
     p.add_argument("--doctor", action="store_true",
                    help="check permissions/config only; no agent run")
+    p.add_argument("--background", metavar="APP",
+                   help="control only APP without activating it; system "
+                        "shortcuts (cmd+space, cmd+tab) are refused")
     p.add_argument("--work-dir", default=None,
                    help="directory for captured frames (default: tempdir)")
     p.add_argument("--replay", default=None, metavar="DIR",
@@ -231,16 +272,37 @@ def main() -> int:
             _parser().error(str(e))
         _log(f"replay mode: {args.replay}")
 
+    if args.background:
+        if args.replay:
+            from . import act
+            act.clear_target_pid()
+            _log("background target resolution skipped during replay")
+        else:
+            try:
+                pid = _resolve_background_target(args.background)
+            except Exception as e:  # noqa: BLE001
+                pid = None
+                _log(f"background target resolution failed: {e}")
+            if pid is None:
+                print(f'[main] background app not running: "{args.background}"',
+                      file=sys.stderr)
+                return 1
+            _log(f'background target "{args.background}" pid={pid}')
+
     # Instant commands skip the planner entirely.
     rc = _run_instant(args.goal, args)
     if rc is not None:
+        if args.background:
+            from . import act
+            act.clear_target_pid()
         return rc
 
     from . import brain
     _log(f"running (press F13 to stop; DESKTOP_STOP_KEY to change)")
     result = brain.run_task(args.goal, dry_run=args.dry_run,
                             max_steps=args.max_steps,
-                            work_dir=args.work_dir)
+                            work_dir=args.work_dir,
+                            background_app=args.background)
     status = result.get("status", "aborted")
     steps = result.get("steps", 0)
     history = result.get("history") or []
