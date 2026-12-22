@@ -20,6 +20,50 @@ import tempfile
 from pathlib import Path
 
 
+class _AutoStopMonitor:
+    """InputMonitor stand-in that reports stop_requested after N polls.
+
+    Lets a suite case exercise the emergency-stop path deterministically —
+    no real F13 keypress needed. Everything else delegates to a real
+    InputMonitor so pause/stop plumbing still runs.
+    """
+
+    available = True
+
+    def __init__(self, after_polls: int):
+        from .input_monitor import InputMonitor
+        self._inner = InputMonitor()
+        self._after = after_polls
+        self._polls = 0
+
+    def note_synthetic(self, _x, _y):
+        return self._inner.note_synthetic(_x, _y) if hasattr(
+            self._inner, "note_synthetic") else None
+
+    def start(self):
+        return self._inner.start()
+
+    def stop(self):
+        return self._inner.stop()
+
+    def clear_stop(self):
+        return self._inner.clear_stop()
+
+    def wait_if_paused(self, timeout=0.2):
+        return self._inner.wait_if_paused(timeout)
+
+    @property
+    def user_active(self):
+        return self._inner.user_active
+
+    @property
+    def stop_requested(self):
+        self._polls += 1
+        if self._polls >= self._after:
+            return True
+        return self._inner.stop_requested
+
+
 def run_case(case: dict) -> dict:
     from . import brain, capture
 
@@ -34,13 +78,28 @@ def run_case(case: dict) -> dict:
     if "decider" in case:
         os.environ["DESKTOP_DECIDER_FAKE"] = json.dumps(case["decider"])
 
-    with tempfile.TemporaryDirectory(prefix="eval-") as td:
-        result = brain.run_task(
-            case["goal"],
-            dry_run=bool(case.get("dry_run", True)),
-            max_steps=int(case.get("max_steps", 5)),
-            work_dir=td,
-        )
+    monitor = None
+    if "stop_after_step" in case:
+        monitor = _AutoStopMonitor(int(case["stop_after_step"]))
+
+    orig_ask = None
+    if case.get("no_prompt"):
+        # Suite runs must never block on a human: stub ask/approval reads.
+        orig_ask = brain._ask_human
+        brain._ask_human = lambda prompt: ""
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="eval-") as td:
+            result = brain.run_task(
+                case["goal"],
+                dry_run=bool(case.get("dry_run", True)),
+                max_steps=int(case.get("max_steps", 5)),
+                work_dir=td,
+                monitor=monitor,
+            )
+    finally:
+        if orig_ask is not None:
+            brain._ask_human = orig_ask
     return result
 
 

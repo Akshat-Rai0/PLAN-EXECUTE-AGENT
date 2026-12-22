@@ -400,7 +400,8 @@ def _approval_answer_yes(answer: str) -> bool:
 
 def run_task(goal: str, *, dry_run: bool = False,
              max_steps: int = 25, work_dir: str | None = None,
-             background_app: str | None = None) -> dict:
+             background_app: str | None = None,
+             monitor: InputMonitor | None = None) -> dict:
     """Run the agent loop. Returns a status dict; never raises."""
     work_dir = work_dir or tempfile.mkdtemp(prefix="desktop-agent-")
     history: list[str] = []
@@ -419,7 +420,8 @@ def run_task(goal: str, *, dry_run: bool = False,
     background = bool(background_app)
     target_pid: int | None = None
 
-    monitor = InputMonitor()
+    if monitor is None:
+        monitor = InputMonitor()
     monitor.start()
     monitor.clear_stop()  # don't inherit a stop keypress from a prior run
     # The CGEventTap is created on the monitor thread — wait briefly for it

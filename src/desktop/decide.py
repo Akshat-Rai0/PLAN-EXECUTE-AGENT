@@ -282,7 +282,10 @@ def _fake_answers(questions: list[Question]) -> dict[str, Answer]:
         ans = Answer(name=q.name, kind=q.kind, backend="fake")
         v = table.get(q.name)
         if q.kind == "noul":
-            ans.probability = float(v) if isinstance(v, (int, float)) else 0.0
+            if q.name in table and v is None:
+                ans.probability = None  # explicit "no verdict"
+            else:
+                ans.probability = float(v) if isinstance(v, (int, float)) else 0.0
         elif q.kind == "choice":
             opts = q.options or []
             ans.choice = str(v) if v in opts else (opts[0] if opts else "")

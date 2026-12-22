@@ -976,6 +976,21 @@ def test_act_cursor_point_uses_created_event():
     assert act._cursor_point(Q()) == ("loc", ("created", None))
 
 
+def test_eval_suite_covers_all_statuses(capsys, monkeypatch):
+    """P4-4: the committed JSONL suite must pass end-to-end with fakes."""
+    from src.desktop import eval_desktop
+
+    suite = (Path(__file__).resolve().parent
+             / "fixtures" / "desktop" / "suite.jsonl")
+    monkeypatch.setattr(sys, "argv",
+                        ["eval_desktop", "--suite", str(suite)])
+    rc = eval_desktop.main()
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    for status in ("done", "unverified", "stuck", "needs_user", "stopped"):
+        assert f"status={status}" in out, out
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 
