@@ -363,6 +363,39 @@ def test_non_terminal_type_and_return_stay_low(monkeypatch):
         safety.Risk.LOW
 
 
+def _el(index, role, title, x=0.0, y=0.0, w=10.0, h=10.0):
+    from src.desktop.elements import AXElement
+    return AXElement(index=index, role=role, title=title, x=x, y=y, w=w, h=h)
+
+
+def test_element_resolver_order_and_no_role_matching():
+    from src.desktop import elements
+
+    tree = [
+        _el(0, "AXButton", "Delete account"),
+        _el(1, "AXButton", "Bookmarks"),
+        _el(2, "AXButton", "OK"),
+        _el(3, "AXButton", "Save draft"),
+        _el(4, "AXButton", "Save file"),
+    ]
+    assert elements.resolve_element(tree, "2") is tree[2]
+    assert elements.resolve_element(tree, '"ok"') is tree[2]
+    assert elements.resolve_element(tree, "AXButton") is None
+    assert elements.resolve_element(tree, "button") is None
+    assert elements.resolve_element(tree, "save") is None
+    assert [el.index for el in elements.element_candidates(tree, "save")] == [3, 4]
+
+
+def test_safety_and_executor_share_element_resolver():
+    from src.desktop import elements, safety
+
+    tree = [_el(0, "AXButton", "Bookmarks"), _el(1, "AXButton", "OK")]
+    cmd = safety.parse_command("click_el OK")
+    via_safety = safety._resolve_element_ref(cmd, tree)
+    via_shared = elements.resolve_element(tree, "OK")
+    assert via_safety is via_shared is tree[1]
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

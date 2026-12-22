@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from . import focus, host, terminal
+from .elements import resolve_element
 from .keymap import combo_is_valid, parse_key_combo
 
 
@@ -167,30 +168,10 @@ def _el_texts(el) -> tuple[str, str, str]:
 
 
 def _resolve_element_ref(cmd: Command, ax_tree):
-    """Best-effort resolve of a click_el arg to an element (or None).
-
-    Duck-typed: accepts objects with .index/.title/.role or dicts.
-    """
+    """Resolve a click_el arg with the shared pure element resolver."""
     if not ax_tree or not cmd.args:
         return None
-    ref = cmd.args[0]
-    try:
-        ref_i = int(ref)
-        for el in ax_tree:
-            idx = getattr(el, "index", None)
-            if idx is None and isinstance(el, dict):
-                idx = el.get("index")
-            if idx == ref_i:
-                return el
-    except (TypeError, ValueError):
-        pass
-    # substring match on title
-    ref_l = _norm(ref)
-    for el in ax_tree:
-        title, _, _ = _el_texts(el)
-        if title and ref_l in _norm(title):
-            return el
-    return None
+    return resolve_element(ax_tree, cmd.args[0])
 
 
 def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:

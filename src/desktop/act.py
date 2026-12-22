@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable
 
 from . import focus
+from .elements import element_candidates, resolve_element
 from .keymap import KEYCODES, combo_is_valid, parse_key_combo
 from .safety import Command
 
@@ -418,9 +419,14 @@ def precondition_ok(cmd: Command, tree: list) -> tuple[bool, str]:
     if cmd.name in ("click_el", "double_el", "right_el"):
         if not cmd.args:
             return False, f"{cmd.name} missing element ref"
-        from .ax_tree import resolve_element  # lazy: Cocoa deps
         el = resolve_element(tree, cmd.args[0])
         if el is None:
+            cands = element_candidates(tree, cmd.args[0])
+            if cands:
+                names = "; ".join(
+                    f'{getattr(c, "index", "?")}:{getattr(c, "role", "?")} '
+                    f'"{getattr(c, "title", "")}"' for c in cands[:5])
+                return False, f"ambiguous element {cmd.args[0]!r}: {names}"
             return False, f"element not found: {cmd.args[0]!r}"
         if getattr(el, "w", 0) <= 0 or getattr(el, "h", 0) <= 0:
             return False, f"element has no geometry: {cmd.args[0]!r}"
@@ -443,7 +449,7 @@ def execute(cmd: Command, tree: list) -> tuple[bool, str]:
             return True, f"control: {name}"
 
         if name == "click_el":
-            from .ax_tree import press_element, resolve_element  # lazy: Cocoa deps
+            from .ax_tree import press_element  # lazy: Cocoa deps
             el = resolve_element(tree, cmd.args[0]) if cmd.args else None
             if el is None:
                 return False, f"element not found: {cmd.args[0] if cmd.args else ''!r}"
@@ -469,7 +475,6 @@ def execute(cmd: Command, tree: list) -> tuple[bool, str]:
             return True, f"clicked @({x:.0f},{y:.0f})"
 
         if name in ("double_el", "right_el", "double_xy", "right_xy"):
-            from .ax_tree import resolve_element  # lazy: Cocoa deps
             q = _q()
             right = name.startswith("right")
             dbl = name.startswith("double")

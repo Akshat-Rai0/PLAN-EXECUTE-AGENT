@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import time
-from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Callable
 
 from . import focus
+from .elements import (AXElement, element_summary, resolve_element,
+                       snapshot_hash)
 
 _AS = None
 _COCOA = None
@@ -42,23 +42,6 @@ INTERACTIVE_ROLES = {
     "AXMenuButton", "AXSlider", "AXComboBox", "AXTab", "AXCell", "AXRow",
     "AXSwitch", "AXIncrementor", "AXDecrementor", "AXDisclosureTriangle",
 }
-
-
-@dataclass
-class AXElement:
-    index: int
-    role: str
-    title: str
-    x: float
-    y: float
-    w: float
-    h: float
-    actions: list[str] = field(default_factory=list)
-    pid: int | None = None
-    subrole: str = ""
-    # Raw AXUIElement — only valid while the source app is alive; use
-    # immediately (press_element) and never persist across steps.
-    ref: Any = None
 
 
 def _ax(element, attr: str):
@@ -314,43 +297,3 @@ def press_element(el: AXElement) -> bool:
             ref, "AXPress") == _as().kAXErrorSuccess
     except Exception:
         return False
-
-
-def element_summary(tree: list[AXElement]) -> str:
-    lines = []
-    for el in tree:
-        lines.append(
-            f'[{el.index}] {el.role} "{el.title}" '
-            f'@({el.x:.0f},{el.y:.0f} {el.w:.0f}x{el.h:.0f})'
-        )
-    return "\n".join(lines)
-
-
-def resolve_element(tree: list[AXElement], ref: str) -> AXElement | None:
-    if not ref:
-        return None
-    ref = ref.strip()
-    if ref.isdigit():
-        idx = int(ref)
-        for el in tree:
-            if el.index == idx:
-                return el
-        return None
-    low = ref.lower()
-    for el in tree:
-        if low in el.title.lower() or low in el.role.lower():
-            return el
-    return None
-
-
-def snapshot_hash(tree) -> str:
-    rows = sorted(
-        (el.role, el.title, round(el.x), round(el.y),
-         round(el.w), round(el.h))
-        for el in tree
-    )
-    h = hashlib.sha1()
-    for row in rows:
-        h.update(repr(row).encode("utf-8"))
-        h.update(b"\n")
-    return h.hexdigest()
