@@ -151,6 +151,33 @@ def same_element_identity(a: Any, b: Any, tolerance: float = 2.0) -> bool:
     return True
 
 
+# Whole-line cap for AX text sent to models: ~80 elements fit, and no
+# element line is ever sliced in half (a truncated line looks like a
+# different element to the planner).
+AX_PROMPT_MAX_CHARS = 6000
+
+
+def cap_whole_lines(text: str, limit: int) -> str:
+    """Cap `text` at `limit` chars without splitting a line.
+
+    Keeps as many complete lines as fit; if the first line alone exceeds
+    the limit it is hard-truncated (there is no whole line to keep).
+    """
+    if len(text) <= limit:
+        return text
+    out = []
+    total = 0
+    for line in text.splitlines():
+        add = len(line) + (1 if out else 0)
+        if out and total + add > limit:
+            break
+        if not out and len(line) > limit:
+            return line[:limit]
+        out.append(line)
+        total += add
+    return "\n".join(out)
+
+
 def snapshot_hash(tree) -> str:
     rows = sorted(
         (_get(el, "role"), _get(el, "title"), _get(el, "value", ""),

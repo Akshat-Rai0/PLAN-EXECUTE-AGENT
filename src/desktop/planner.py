@@ -15,6 +15,8 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 
+from .elements import AX_PROMPT_MAX_CHARS, cap_whole_lines
+
 load_dotenv()
 
 
@@ -147,7 +149,12 @@ def _build_prompt(goal: str, history: list[str], ax_text: str,
     for h in history[-10:]:
         hist_lines.append(h[:200])
     hist = "\n".join(hist_lines) if hist_lines else "(none)"
-    ax = ax_text[:1500] if ax_text else "(AX tree unavailable)"
+    if ax_text:
+        ax = cap_whole_lines(ax_text, AX_PROMPT_MAX_CHARS)
+        _log(f"AX prompt text: {len(ax)} chars "
+             f"(~{max(1, len(ax) // 4)} tokens, cap {AX_PROMPT_MAX_CHARS})")
+    else:
+        ax = "(AX tree unavailable)"
     return (
         "You are a GUI automation planner for macOS. You control the "
         "computer via the commands below. Reply with ONLY command lines — "

@@ -812,6 +812,50 @@ def test_type_landed_verifies_axvalue_not_title(monkeypatch):
     assert brain._type_landed(safety.parse_command("type C# world")) is False
 
 
+def test_cap_whole_lines_never_splits_a_line():
+    from src.desktop import elements
+
+    text = "\n".join(f"line{i:03d} " + "x" * 50 for i in range(200))
+    capped = elements.cap_whole_lines(text, 6000)
+    assert len(capped) <= 6000 + 60  # at most one over-long first line
+    # Every kept line is a complete original line.
+    kept = set(capped.splitlines())
+    for line in text.splitlines():
+        if line in kept:
+            assert line == line.rstrip()
+    # The tail was dropped, not truncated mid-line.
+    assert "line199" not in capped
+    assert capped.splitlines()[-1].startswith("line")
+
+
+def test_planner_ax_text_capped_on_whole_lines_and_cost_logged(capsys):
+    from src.desktop import planner
+
+    ax_text = "\n".join(
+        f'[{i}] AXButton "element number {i} with a fairly long title" '
+        f'@(0,0 10x10)' for i in range(300))
+    prompt = planner._build_prompt("goal", [], ax_text, 1)
+    ax_section = prompt.split("ACCESSIBILITY ELEMENTS:\n", 1)[1]
+    ax_section = ax_section.split("\n\nRECENT HISTORY", 1)[0]
+    # Whole lines only: no partial element line at the boundary.
+    for line in ax_section.splitlines():
+        assert line.startswith("[") and line.rstrip().endswith(")")
+    err = capsys.readouterr().err
+    assert "token" in err.lower()
+
+
+def test_decider_ax_text_uses_same_whole_line_cap():
+    from src.desktop import brain
+    from src.desktop.elements import AXElement
+
+    tree = [AXElement(index=i, role="AXButton",
+                      title=f"element {i} " + "t" * 60,
+                      x=0, y=0, w=1, h=1) for i in range(300)]
+    text = brain._decider_ax_text(tree)
+    assert len(text) <= 6000 + 80
+    assert "element 299" not in text
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

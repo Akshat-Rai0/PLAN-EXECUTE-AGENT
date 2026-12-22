@@ -14,6 +14,7 @@ from typing import Any
 from . import (ax_tree, capture, decide, focus, host, input_monitor, mapping,
                notes, planner, safety, terminal)
 from .decide import Question
+from .elements import AX_PROMPT_MAX_CHARS, cap_whole_lines
 from .input_monitor import InputMonitor
 from .planner import PlannerExhausted
 from .safety import Command, Risk
@@ -355,6 +356,12 @@ def _decider_questions() -> list[Question]:
                  "Does the agent need the user?",
                  options=["none", "approval", "login/captcha", "stuck"]),
     ]
+
+
+def _decider_ax_text(tree: list) -> str:
+    """AX summary for the decider, capped on whole lines like the planner."""
+    return cap_whole_lines(ax_tree.element_summary(tree),
+                           AX_PROMPT_MAX_CHARS)
 
 
 def _ask_human(prompt: str) -> str:
@@ -839,7 +846,7 @@ def run_task(goal: str, *, dry_run: bool = False,
                     "commands_executed": executed[-10:],
                     "ax_diff": ("unchanged" if post_hash == pre_hash else "changed"),
                     "ax_elements": len(post_tree),
-                    "ax_elements_text": ax_tree.element_summary(post_tree)[:1500],
+                    "ax_elements_text": _decider_ax_text(post_tree),
                     "history_tail": history[-5:],
                     # internal: decide.py attaches this as image evidence
                     "_screenshot_path": latest_frame.path,
@@ -929,8 +936,7 @@ def run_task(goal: str, *, dry_run: bool = False,
                         "goal": goal,
                         "expected_outcome": expected_outcome or goal,
                         "commands_executed": executed[-10:],
-                        "ax_elements_text":
-                            ax_tree.element_summary(post_tree)[:1500],
+                        "ax_elements_text": _decider_ax_text(post_tree),
                         "history_tail": history[-5:],
                         "_screenshot_path": latest_frame.path,
                     }, [_done_question()])
