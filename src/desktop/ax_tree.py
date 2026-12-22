@@ -71,6 +71,17 @@ def _as_list(value) -> list:
         return []
 
 
+def _element_pid(el) -> int | None:
+    """Real owning pid via AXUIElementGetPid; None when unavailable."""
+    try:
+        err, pid = _as().AXUIElementGetPid(el, None)
+        if err == _as().kAXErrorSuccess and isinstance(pid, int):
+            return pid
+    except Exception:
+        pass
+    return None
+
+
 def _geometry(element) -> tuple[float, float, float, float]:
     pos, _ = _ax(element, "AXPosition")
     size, _ = _ax(element, "AXSize")
@@ -306,7 +317,10 @@ def _describe_hit(el, pid: int | None) -> AXElement:
     return AXElement(
         index=-1, role=_ax_str(el, "AXRole") or "AXUnknown",
         title=title, x=x, y=y, w=w, h=h, actions=[],
-        pid=pid if isinstance(pid, int) else None,
+        # Real owner pid — a hit test returns whatever app is physically at
+        # the point, which on multi-Space desktops can be a different app.
+        # Falls back to the caller's pid only when AXUIElementGetPid fails.
+        pid=_element_pid(el) or (pid if isinstance(pid, int) else None),
         subrole=_ax_str(el, "AXSubrole"), ref=el,
     )
 
@@ -380,6 +394,34 @@ def default_button_info(pid: int | None = None) -> dict | None:
         "subrole": _ax_str(button, "AXSubrole"),
         "title": title,
     }
+
+
+def window_frames(pid: int | None = None
+                  ) -> list[tuple[float, float, float, float]]:
+    """(x, y, w, h) frames of an app's windows in global display points.
+
+    AXWindows alone misses apps (e.g. Chromium) that only expose
+    AXFocusedWindow/AXMainWindow, so all three are read and deduped.
+    """
+    if not _trusted() or pid is None:
+        return []
+    try:
+        app_el = _as().AXUIElementCreateApplication(pid)
+    except Exception:
+        return []
+    frames = []
+    for attr in ("AXWindows", "AXFocusedWindow", "AXMainWindow"):
+        val, _ = _ax(app_el, attr)
+        els = (_as_list(val) if attr == "AXWindows"
+               else ([val] if val is not None else []))
+        for w in els:
+            x, y, ww, hh = _geometry(w)
+            if ww <= 0 or hh <= 0:
+                continue
+            frame = (round(x, 1), round(y, 1), round(ww, 1), round(hh, 1))
+            if frame not in frames:
+                frames.append(frame)
+    return frames
 
 
 def press_element(el: AXElement) -> bool:

@@ -1550,3 +1550,245 @@ def test_background_global_shortcut_refuses_rest_of_turn(tmp_path, monkeypatch):
                for h in result["history"])
     assert not any("should-not-land" in h for h in result["history"])
     assert fake_act.executed == []
+
+
+# ------------------------------------------------- hit-test ownership (P2-2 fix)
+
+def test_element_chain_reports_real_owner_pid(monkeypatch):
+    """element_chain must label elements with the OWNING pid from
+    AXUIElementGetPid — not the requested pid — so callers can tell a hit
+    on another app's window apart from a hit on the target."""
+    from src.desktop import ax_tree
+
+    class Wrap:
+        def __init__(self, key):
+            self.key = key
+
+        def __eq__(self, other):
+            return isinstance(other, Wrap) and other.key == self.key
+
+        def __hash__(self):
+            return hash(self.key)
+
+    hit, parent, app = Wrap("hit"), Wrap("parent"), Wrap("app")
+    attrs = {
+        "hit": {"AXRole": "AXGroup", "AXTitle": "", "AXDescription": None,
+                "AXValue": None, "AXSubrole": None, "AXPosition": None,
+                "AXSize": None, "AXParent": parent},
+        "parent": {"AXRole": "AXGroup", "AXTitle": "", "AXDescription": None,
+                   "AXValue": None, "AXSubrole": None, "AXPosition": None,
+                   "AXSize": None, "AXParent": app},
+        "app": {"AXRole": "AXApplication", "AXTitle": "Other",
+                "AXDescription": None, "AXValue": None, "AXSubrole": None,
+                "AXPosition": None, "AXSize": None, "AXParent": None},
+    }
+    pids = {"hit": 999, "parent": 999, "app": 999}
+
+    def fake_ax(el, attr):
+        return attrs[el.key].get(attr), 0
+
+    class AS:
+        kAXErrorSuccess = 0
+        kAXValueCGPointType = 1
+        kAXValueCGSizeType = 2
+
+        @staticmethod
+        def AXUIElementCreateSystemWide():
+            return "SW"
+
+        @staticmethod
+        def AXUIElementCopyElementAtPosition(sw, x, y, out):
+            return 0, hit
+
+        @staticmethod
+        def AXUIElementGetPid(el, out):
+            return 0, pids[el.key]
+
+        @staticmethod
+        def AXValueGetValue(v, t, out):
+            return False, None
+
+    monkeypatch.setattr(ax_tree, "_trusted", lambda: True)
+    monkeypatch.setattr(ax_tree, "_as", lambda: AS)
+    monkeypatch.setattr(ax_tree, "_ax", fake_ax)
+
+    chain = ax_tree.element_chain(10, 20, pid=53541)
+    assert chain
+    # Real owner pid (999), not the requested pid (53541).
+    assert all(el.pid == 999 for el in chain)
+
+
+def _pid_el(pid):
+    from src.desktop.elements import AXElement
+    return AXElement(index=0, role="AXGroup", title="", x=0, y=0, w=1, h=1,
+                     pid=pid)
+
+
+def test_usable_hit_chain_drops_foreign_owner():
+    from src.desktop import brain
+
+    foreign = [_pid_el(999)]
+    own = [_pid_el(42)]
+    unknown = [_pid_el(None)]
+    assert brain._usable_hit_chain(foreign, 42) == []
+    assert brain._usable_hit_chain(own, 42) == own
+    assert brain._usable_hit_chain(unknown, 42) == unknown
+    assert brain._usable_hit_chain(foreign, None) == foreign
+    assert brain._usable_hit_chain([], 42) == []
+
+
+def test_targets_for_command_marks_foreign_hit_as_unknown(monkeypatch):
+    """A coordinate click that hit-tests onto ANOTHER app's window must
+    classify as unknown (approval), never LOW — otherwise the CGEvent
+    click lands on the wrong app."""
+    from src.desktop import brain, safety
+
+    monkeypatch.setattr(brain.ax_tree, "element_chain",
+                        lambda x, y, pid=None: [_pid_el(999)])
+    cmd = safety.parse_command("click_xy 10 20")
+    targets = brain._targets_for_command(cmd, [], False, None,
+                                         expected_pid=42)
+    assert targets == []
+    assert safety.classify(cmd, targets=targets) is safety.Risk.NEEDS_APPROVAL
+
+
+def test_settled_hit_targets_waits_out_space_transition(monkeypatch):
+    """After activation, the hit test may see the outgoing Space's
+    elements or nothing until the transition finishes — poll for the
+    expected owner."""
+    from src.desktop import brain
+
+    seq = iter([[], [_pid_el(999)], [_pid_el(42)]])
+    monkeypatch.setattr(brain.ax_tree, "element_chain",
+                        lambda x, y, pid=None: next(seq, [_pid_el(42)]))
+    monkeypatch.setattr(brain.time, "sleep", lambda s: None)
+
+    chain, state = brain._settled_hit_targets(1, 2, 42, timeout_s=5)
+    assert state == "hit"
+    assert chain[0].pid == 42
+
+
+def test_settled_hit_targets_reports_foreign_and_empty(monkeypatch):
+    from src.desktop import brain
+
+    monkeypatch.setattr(brain.ax_tree, "element_chain",
+                        lambda x, y, pid=None: [_pid_el(999)])
+    monkeypatch.setattr(brain.time, "sleep", lambda s: None)
+    chain, state = brain._settled_hit_targets(1, 2, 42, timeout_s=0.01)
+    assert state == "foreign"
+
+    monkeypatch.setattr(brain.ax_tree, "element_chain",
+                        lambda x, y, pid=None: [])
+    chain, state = brain._settled_hit_targets(1, 2, 42, timeout_s=0.01)
+    assert state == "empty"
+
+
+def test_point_in_app_window_uses_ax_frames(monkeypatch):
+    from src.desktop import brain
+
+    monkeypatch.setattr(brain.ax_tree, "window_frames",
+                        lambda pid: [(0, 100, 500, 400)])
+    assert brain._point_in_app_window(250, 300, 42) is True
+    assert brain._point_in_app_window(600, 300, 42) is False
+    assert brain._point_in_app_window(250, 50, 42) is False
+
+
+def _approved_click_xy_run(monkeypatch, tmp_path, hit_chain, window_frames):
+    """Drive run_task with a planner that emits one click_xy needing
+    approval; hit_chain/window_frames control the post-approval hit test."""
+    if not HAS_MAC_AX:
+        _install_ax_stubs(monkeypatch)
+    from src.desktop import brain, safety
+
+    class Monitor:
+        available = False
+        user_active = False
+        stop_requested = False
+
+        def start(self): pass
+        def clear_stop(self): pass
+        def wait_if_paused(self, timeout=0.2): pass
+        def note_synthetic(self, x, y): pass
+        def stop(self): pass
+
+    class Act:
+        executed = []
+
+        def set_synthetic_hook(self, fn): pass
+        def clear_target_pid(self): pass
+        def release_all(self): return False
+        def precondition_ok(self, cmd, tree, expected=None): return True, "ok"
+        def execute(self, cmd, tree):
+            self.executed.append(cmd.raw)
+            return True, "ok"
+
+    fake_act = Act()
+    frames = tmp_path / "frames"
+    frames.mkdir(exist_ok=True)
+    _make_jpegs(frames, n=1)
+    plan = tmp_path / "plan.txt"
+    plan.write_text("EXPECTED: click the thing\nclick_xy 10 20\n")
+
+    monkeypatch.setenv("DESKTOP_PLANNER_FAKE", str(plan))
+    monkeypatch.setenv("DESKTOP_DECIDER_FAKE",
+                       '{"done": 0.0, "anomaly": 0.0, "needs_user": "none"}')
+    monkeypatch.setenv("DESKTOP_TASKS_FILE", str(tmp_path / "t.jsonl"))
+    monkeypatch.setenv("DESKTOP_NOTES_FILE", str(tmp_path / "n.json"))
+    monkeypatch.setattr(brain, "InputMonitor", Monitor)
+    monkeypatch.setattr(brain, "_load_act", lambda: fake_act)
+    monkeypatch.setattr(brain, "_HIT_SETTLE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(brain.ax_tree, "get_ax_tree", lambda **kw: [])
+    monkeypatch.setattr(brain.ax_tree, "focused_element_info",
+                        lambda **kw: None)
+    monkeypatch.setattr(brain.ax_tree, "element_chain", hit_chain)
+    monkeypatch.setattr(brain.ax_tree, "window_frames", window_frames)
+    monkeypatch.setattr(brain.mapping, "display_bounds",
+                        lambda: (0.0, 0.0, 100.0, 100.0))
+    monkeypatch.setattr(brain.focus, "frontmost_pid", lambda *a: 42)
+    monkeypatch.setattr(brain.focus, "make_front_app", lambda: object())
+    monkeypatch.setattr(brain.focus, "bring_to_front",
+                        lambda front, pid: "activate")
+    monkeypatch.setattr(brain.host, "is_host_pid", lambda pid: False)
+    monkeypatch.setattr(safety, "approval_prompt", lambda cmd: True)
+
+    capture.set_frame_source(capture.ReplaySource(str(frames)))
+    try:
+        result = brain.run_task("click it", dry_run=False, max_steps=2,
+                                work_dir=str(tmp_path / "work"))
+    finally:
+        capture.set_frame_source(None)
+    return result, fake_act
+
+
+def test_approved_click_on_foreign_app_is_refused(monkeypatch, tmp_path):
+    """Post-approval hit test still lands on another app → refuse, never
+    execute (the Space-transition / wrong-window case)."""
+    result, act = _approved_click_xy_run(
+        monkeypatch, tmp_path,
+        hit_chain=lambda x, y, pid=None: [_pid_el(999)],
+        window_frames=lambda pid: [(0, 0, 100, 100)])
+    assert not any("click_xy" in e for e in act.executed)
+    assert any("another app" in h or "unknown target" in h
+               for h in result["history"])
+
+
+def test_approved_click_empty_hit_inside_window_executes(monkeypatch, tmp_path):
+    """Chromium-style gap: approved click, hit test empty, but the point
+    is verifiably inside the target app's window and it is frontmost →
+    the approved click may run."""
+    result, act = _approved_click_xy_run(
+        monkeypatch, tmp_path,
+        hit_chain=lambda x, y, pid=None: [],
+        window_frames=lambda pid: [(0, 0, 100, 100)])
+    assert any("click_xy" in e for e in act.executed)
+
+
+def test_approved_click_empty_hit_outside_window_refused(monkeypatch, tmp_path):
+    """Empty hit test AND point outside every target window → the click
+    would land on the desktop/another Space → refuse."""
+    result, act = _approved_click_xy_run(
+        monkeypatch, tmp_path,
+        hit_chain=lambda x, y, pid=None: [],
+        window_frames=lambda pid: [(0, 0, 5, 5)])
+    assert not any("click_xy" in e for e in act.executed)
+    assert any("target unknown" in h for h in result["history"])

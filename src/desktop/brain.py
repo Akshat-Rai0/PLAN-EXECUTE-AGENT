@@ -88,13 +88,117 @@ def _input_target_is_host(background: bool, target_pid: int | None,
     return host.is_host_pid(_input_target_pid(background, target_pid))
 
 
+_COORD_TARGET_VERBS = {"click_xy", "double_xy", "right_xy", "drag",
+                       "hold", "release"}
+_HIT_SETTLE_TIMEOUT_S = 1.5
+_HIT_POLL_S = 0.15
+
+
+def _coordinate_hit_point(cmd: Command) -> tuple[float, float] | None:
+    """Display-point (x, y) a coordinate verb lands on, or None."""
+    name = cmd.name
+    if name in ("click_xy", "double_xy", "right_xy"):
+        if len(cmd.args) < 2:
+            return None
+        try:
+            return float(cmd.args[0]), float(cmd.args[1])
+        except ValueError:
+            return None
+    if name == "drag":
+        if len(cmd.args) < 4:
+            return None
+        try:
+            return float(cmd.args[2]), float(cmd.args[3])
+        except ValueError:
+            return None
+    if name in ("hold", "release"):
+        return _cursor_pos()
+    return None
+
+
+def _chain_owner_pids(chain) -> set[int]:
+    return {el.pid for el in chain
+            if isinstance(getattr(el, "pid", None), int)}
+
+
+def _usable_hit_chain(chain, expected_pid: int | None):
+    """Drop hit chains that provably belong to another app.
+
+    element_chain returns whatever is physically at the point — on a
+    multi-Space desktop that can be a different app's window even when
+    the target's AX frame covers the same coordinates. A foreign-owned
+    chain must classify as unknown (approval) and must never execute.
+    Elements without a readable owner pid are kept: they cannot prove
+    the hit is foreign.
+    """
+    if not chain or expected_pid is None:
+        return chain
+    owners = _chain_owner_pids(chain)
+    if owners and expected_pid not in owners:
+        return []
+    return chain
+
+
+def _settled_hit_targets(x: float, y: float, expected_pid: int,
+                         timeout_s: float | None = None):
+    """Poll the hit test until it reflects the expected app.
+
+    Activating an app on another Space is asynchronous: lsappinfo reports
+    it frontmost before the Space transition finishes, so a single hit
+    test can see the outgoing Space's elements or nothing. Poll until the
+    chain is usable, foreign, or time expires.
+
+    Returns (chain, state): "hit" (usable chain), "empty" (repeatedly
+    nothing there), or "foreign" (another app owns the point).
+    """
+    if timeout_s is None:
+        timeout_s = _HIT_SETTLE_TIMEOUT_S
+    deadline = time.monotonic() + timeout_s
+    chain = []
+    state = "empty"
+    while True:
+        try:
+            chain = ax_tree.element_chain(x, y) or []
+        except Exception:  # noqa: BLE001
+            chain = []
+        if chain:
+            owners = _chain_owner_pids(chain)
+            if not owners or expected_pid in owners:
+                return chain, "hit"
+            state = "foreign"
+        else:
+            state = "empty"
+        if time.monotonic() >= deadline:
+            return chain, state
+        time.sleep(_HIT_POLL_S)
+
+
+def _point_in_app_window(x: float, y: float, pid: int) -> bool:
+    """True when (x, y) falls inside one of pid's AX window frames.
+
+    Last-resort check for apps (e.g. Chromium) whose web content does not
+    answer AXUIElementCopyElementAtPosition: an empty hit chain is only
+    acceptable when the point is verifiably inside the target's window.
+    """
+    try:
+        for wx, wy, ww, wh in ax_tree.window_frames(pid):
+            if wx <= x < wx + ww and wy <= y < wy + wh:
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def _targets_for_command(cmd: Command, tree: list, background: bool,
-                         target_pid: int | None):
+                         target_pid: int | None,
+                         expected_pid: int | None = None):
     """Elements a command will land on, for target-aware risk screening.
 
     Returns None when the command has no target set (caller falls back to
     static classification). An empty list means "we looked and found nothing"
-    — classify() treats that as unknown and asks.
+    — classify() treats that as unknown and asks. `expected_pid` is the app
+    the input is meant for; hit chains owned by a different pid collapse
+    to the same empty/unknown result.
     """
     name = cmd.name
     pid = target_pid if background else None
@@ -103,27 +207,12 @@ def _targets_for_command(cmd: Command, tree: list, background: bool,
             return None
         el = ax_tree.resolve_element(tree, cmd.args[0])
         return [el] if el is not None else None
-    if name in ("click_xy", "double_xy", "right_xy"):
-        if len(cmd.args) < 2:
-            return None
-        try:
-            x, y = float(cmd.args[0]), float(cmd.args[1])
-        except ValueError:
-            return None
-        return ax_tree.element_chain(x, y, pid=pid)
-    if name == "drag":
-        if len(cmd.args) < 4:
-            return None
-        try:
-            x2, y2 = float(cmd.args[2]), float(cmd.args[3])
-        except ValueError:
-            return None
-        return ax_tree.element_chain(x2, y2, pid=pid)
-    if name in ("hold", "release"):
-        pos = _cursor_pos()
-        if pos is None:
-            return []
-        return ax_tree.element_chain(pos[0], pos[1], pid=pid)
+    if name in _COORD_TARGET_VERBS:
+        point = _coordinate_hit_point(cmd)
+        if point is None:
+            return [] if name in ("hold", "release") else None
+        chain = ax_tree.element_chain(point[0], point[1], pid=pid)
+        return _usable_hit_chain(chain, expected_pid)
     if name == "key":
         combo = safety._key_combo(cmd)
         if (combo is None or combo.key not in ("return", "space")
@@ -729,7 +818,9 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if act is not None and not dry_run:
                     try:
                         classify_targets = _targets_for_command(
-                            cmd, fresh_tree, background, target_pid)
+                            cmd, fresh_tree, background, target_pid,
+                            expected_pid=_input_target_pid(
+                                background, target_pid))
                     except Exception:  # noqa: BLE001
                         classify_targets = []
                 risk = safety.classify(
@@ -765,9 +856,50 @@ def run_task(goal: str, *, dry_run: bool = False,
                     if resumed_tree is not None:
                         fresh_tree = resumed_tree
                     post_targets = None
+                    verified_blind = False
+                    coord_point = _coordinate_hit_point(cmd)
                     try:
-                        post_targets = _targets_for_command(
-                            cmd, fresh_tree, background, target_pid)
+                        if coord_point is not None:
+                            # The approval prompt just stole focus; the
+                            # target's Space transition may still be
+                            # running. Poll the hit test until it reflects
+                            # the approved app instead of trusting one
+                            # snapshot taken mid-animation.
+                            chain, hstate = _settled_hit_targets(
+                                coord_point[0], coord_point[1], prompt_pid)
+                            if hstate == "foreign":
+                                _hist(history, f"step{step} {cmd.raw} → "
+                                              "refused: hit target belongs "
+                                              "to another app")
+                                _log(f"step {step} refused foreign target: "
+                                     f"{cmd.raw}")
+                                batch_failed = True
+                                break
+                            if hstate == "empty":
+                                if (_point_in_app_window(
+                                        coord_point[0], coord_point[1],
+                                        prompt_pid)
+                                        and focus.frontmost_pid()
+                                        == prompt_pid):
+                                    # The app owns the window but exposes
+                                    # no AX element at the point (e.g.
+                                    # Chromium web content). Approval
+                                    # already covered this click.
+                                    verified_blind = True
+                                    post_targets = []
+                                else:
+                                    _hist(history, f"step{step} {cmd.raw} → "
+                                                  "refused: target unknown "
+                                                  "after refocus")
+                                    _log(f"step {step} refused unknown "
+                                         f"target: {cmd.raw}")
+                                    batch_failed = True
+                                    break
+                            else:
+                                post_targets = chain
+                        else:
+                            post_targets = _targets_for_command(
+                                cmd, fresh_tree, background, target_pid)
                     except Exception:  # noqa: BLE001
                         post_targets = []
                     risk = safety.classify(
@@ -778,7 +910,8 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
                         _log(f"step {step} blocked after refocus: {cmd.raw}")
                         continue
-                    if risk is Risk.NEEDS_APPROVAL and post_targets == []:
+                    if (risk is Risk.NEEDS_APPROVAL and post_targets == []
+                            and not verified_blind):
                         _hist(history, f"step{step} {cmd.raw} → refused: "
                                       "target unknown after refocus")
                         _log(f"step {step} refused unknown target: {cmd.raw}")
