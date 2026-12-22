@@ -253,10 +253,16 @@ def _drag(x1: float, y1: float, x2: float, y2: float) -> None:
             _release_mouse()
 
 
+def _cursor_point(q):
+    """Current cursor position. CGEventGetLocation(None) returns (0,0);
+    it needs a real event — CGEventCreate(None) makes a cursor-state one."""
+    return q.CGEventGetLocation(q.CGEventCreate(None))
+
+
 def _hold_mouse() -> None:
     global _HELD_MOUSE, _HELD_BUTTON, _HELD_POINT
     q = _q()
-    point = q.CGEventGetLocation(None)
+    point = _cursor_point(q)
     _post_mouse(q.CGEventCreateMouseEvent(
         _source(), q.kCGEventLeftMouseDown,
         point, q.kCGMouseButtonLeft))
@@ -275,7 +281,7 @@ def _release_mouse() -> None:
         up_type = q.kCGEventOtherMouseUp
     else:
         up_type = q.kCGEventLeftMouseUp
-    point = _HELD_POINT or q.CGEventGetLocation(None)
+    point = _HELD_POINT or _cursor_point(q)
     _post_mouse(q.CGEventCreateMouseEvent(
         _source(), up_type, q.CGPointMake(*point), button))
     _HELD_MOUSE = False

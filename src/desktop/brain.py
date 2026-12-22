@@ -244,8 +244,10 @@ def _type_landed(cmd: Command, pid: int | None = None) -> bool | None:
 
 def _cursor_pos() -> tuple[float, float] | None:
     try:
-        from Quartz import CGEventGetLocation
-        p = CGEventGetLocation(None)
+        from Quartz import CGEventCreate, CGEventGetLocation
+        # CGEventGetLocation(None) always returns (0,0) — it needs a real
+        # event object; CGEventCreate(None) makes a cursor-state event.
+        p = CGEventGetLocation(CGEventCreate(None))
         return (p.x, p.y)
     except Exception:  # noqa: BLE001
         return None

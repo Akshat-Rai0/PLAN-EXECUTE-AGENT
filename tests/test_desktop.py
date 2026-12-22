@@ -939,6 +939,43 @@ def test_plan_next_still_raises_on_400(monkeypatch, tmp_path):
         planner.plan_next("g", [], "", str(img), 1)
 
 
+def test_cursor_pos_reads_location_from_created_event(monkeypatch):
+    import types
+    from src.desktop import brain
+
+    seen = {}
+
+    def fake_create(src):
+        seen["src"] = src
+        return "EVENT"
+
+    def fake_get_location(ev):
+        seen["ev"] = ev
+        return types.SimpleNamespace(x=11.0, y=22.0)
+
+    fake_quartz = types.SimpleNamespace(
+        CGEventCreate=fake_create, CGEventGetLocation=fake_get_location)
+    monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
+
+    assert brain._cursor_pos() == (11.0, 22.0)
+    assert seen["ev"] == "EVENT"
+
+
+def test_act_cursor_point_uses_created_event():
+    from src.desktop import act
+
+    class Q:
+        @staticmethod
+        def CGEventCreate(src):
+            return ("created", src)
+
+        @staticmethod
+        def CGEventGetLocation(ev):
+            return ("loc", ev)
+
+    assert act._cursor_point(Q()) == ("loc", ("created", None))
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 
