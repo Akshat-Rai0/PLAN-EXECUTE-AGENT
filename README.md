@@ -182,18 +182,57 @@ python3 -m src.agents.plan_execute.main "your task here"
 
 ### macOS Desktop Agent
 
-The desktop agent can control a named app without activating it:
+A standalone text-in/text-out computer-use agent under `src/desktop/` —
+separate from the LangGraph system above. It drives the Mac via screenshots,
+the Accessibility tree, and CGEvent input, with a planner/decider LLM loop
+and a fail-closed local safety layer.
 
 ```bash
+# Foreground: act on whatever app is frontmost
+python3 -m src.desktop.main "open a new tab and navigate to example.com"
+
+# Target a specific app (activated and verified before input is sent)
+python3 -m src.desktop.main --app TextEdit "type hello world"
+
+# Background: control an app without activating it
 python3 -m src.desktop.main --background "TextEdit" "type hello world"
 ```
 
-Background mode routes input and accessibility reads to the target app, keeps
-the F13 emergency stop, and does not pause when you use other apps. System
-shortcuts such as `cmd+space` and `cmd+tab` are refused, including instant
-commands. `open` is limited to the target app. The planner still receives a
-full-screen screenshot, and mouse actions are limited to visible target-app
-windows.
+Useful flags: `--dry-run` (plan without acting), `--doctor` (permission/key
+preflight, no LLM calls), `--max-steps N`, `--replay DIR` (deterministic
+frame playback for tests), `--history` (recent runs), `--app`/`--background`
+(target selection), `--fake-planner`/`--fake-decider` (scripted providers).
+
+Instant commands skip the planner entirely for simple input:
+`"type hello"`, `"press cmd+s"`, `"scroll down"`, `"open Safari"`.
+
+**Safety model** (all fail-closed):
+
+- One shared key-combo parser feeds classification and execution; risky
+  combos (quit/close/delete/send/global shortcuts) require approval.
+- Element refs resolve by index → exact title → unique whole-word match;
+  roles never match and ambiguity refuses.
+- Coordinate clicks are hit-tested through the AX tree; the hit must belong
+  to the target app (verified by owning pid) or the command needs approval.
+  After approval the agent waits out Space transitions and re-verifies.
+- Keyboard/pointer input is never sent to the terminal/app that launched
+  the agent; other terminals require approval for `type`/`return`.
+- Approval and `ask_user` prompts flush terminal type-ahead first, then
+  re-activate and re-verify the target before sending input.
+- `open` accepts validated app names only — no paths, URLs, or bare-`open`
+  fallback.
+- Planner/decider payloads mark screen, AX, and history text as untrusted
+  data; AX text is capped on whole lines.
+
+**Providers:** planner chain `google:gemini-3.5-flash-lite` →
+`google:gemma-4-31b-it` → `openrouter:nvidia/nemotron-3.5-super-vl:free`
+(env `PLANNER_MODELS`); decider chain Google Decisions → OpenRouter
+Decisions → local heuristic (env `DECIDER_MODELS`). Requires
+`GEMINI_API_KEY` and/or `OPENROUTER_API_KEY`, plus macOS Screen Recording
+and Accessibility permissions (`--doctor` checks).
+
+Docs: `docs/desktop/` — feature status, command reference, system wiring,
+and the manual Mac smoke test.
 
 ## Setup
 ```bash
@@ -421,22 +460,46 @@ src/
         replan.py     check_new_info novelty detection & adaptive replaner
         human.py      HITL approval gates & clarification question handlers
   synthesis/          dynamic tool generation, validation, registration
+  desktop/            macOS desktop agent (separate brain, see above)
+    main.py           CLI entry: goal, --app/--background/--dry-run/--doctor
+    brain.py          core loop: capture → AX → planner → safety → execute → decider
+    planner.py        vision planner provider chain (Gemini → Gemma → OpenRouter)
+    decide.py         typed decider questions (done/anomaly/needs_user)
+    safety.py         command parsing, risk classification, approval prompts
+    act.py            CGEvent/AXPress executor, background pid targeting
+    ax_tree.py        AX tree walk, hit-testing, window frames (macOS adapter)
+    elements.py       pure AXElement model, resolution, identity checks
+    capture.py        screencapture frames + replay source
+    mapping.py        screenshot pixels ↔ display points
+    keymap.py         shared key-combo parser (safety + executor)
+    focus.py          frontmost reads, refocus with read-back verification
+    host.py           host terminal/app detection (input never targets it)
+    terminal.py       TTY type-ahead flush for prompts
+    input_monitor.py  pause-on-input + F13 emergency stop
+    instant.py        pre-model instant command grammar
+    notes.py/tasks.py per-app notes and JSONL run history
+    eval_desktop.py   JSONL eval suite runner
   plans/              saved plans for debugging and analysis
   eval/               golden dataset (28 goals), LLM-as-judge, ablation runner
 frontend/             FastAPI static hosting + React UI (Chat + Debugger)
 docs/
+  desktop/            desktop agent docs (features, commands, wiring, smoke test)
   interactive_flow_visualizer.html  ⚡ Standalone interactive HTML node & flow visualizer
   plan-and-execute-agent.html       Architecture & project spec
   system-wiring.html                System wiring and sequence diagrams
   TOOL_DEFINITIONS.md               Complete tool reference
-tests/                136+ automated pytest test suite
+tests/                400+ automated pytest test suite
 ```
 
 ## Testing
 
 The project includes comprehensive regression tests covering all LangGraph components and a golden dataset for system evaluation.
 
-### Test Coverage (136 tests total)
+### Test Coverage (400+ tests total)
+- **test_desktop.py** (153 tests) - Desktop agent: command parsing, safety
+  classification, element resolution, hit-test ownership, approval/refocus
+  ordering, host-terminal protection, planner/decider fakes, replay-mode
+  end-to-end runs covering all five result statuses
 - **test_routing.py** - Graph conditional edge routing logic
 - **test_reason_node.py** (7 tests) - Reasoning node execution and context handling  
 - **test_tavily_search_node.py** (12 tests) - Search node and context extraction
@@ -504,6 +567,11 @@ python3 src/eval/golden_dataset.py
 ```bash
 # Run all tests
 python3 -m pytest tests/ -v
+
+# Desktop agent suite + JSONL eval fixtures (mock provider keys)
+ANTHROPIC_API_KEY=mock GROQ_API_KEY=mock OPENROUTER_API_KEY=mock TAVILY_API_KEY=mock \
+  python3 -m pytest tests/test_desktop.py -q
+.venv/bin/python -m src.desktop.eval_desktop --suite tests/fixtures/desktop/suite.jsonl
 
 # Run specific test file
 python3 -m pytest tests/test_routing.py -v
