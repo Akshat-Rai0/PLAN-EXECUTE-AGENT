@@ -1033,6 +1033,7 @@ def test_instant_input_with_app_focuses_target_first(monkeypatch):
     monkeypatch.setattr(focus, "make_front_app", lambda: object())
     monkeypatch.setattr(focus, "bring_to_front",
                         lambda front, pid: calls.append(("front", pid)) or "activate")
+    monkeypatch.setattr(focus, "frontmost_pid", lambda front: 4242)
     monkeypatch.setattr(act, "execute",
                         lambda cmd, tree: calls.append(("exec", cmd.raw)) or (True, "ok"))
     monkeypatch.setattr(safety, "approval_prompt", lambda cmd: True)
@@ -1046,6 +1047,37 @@ def test_instant_input_with_app_focuses_target_first(monkeypatch):
     names = [c[0] for c in calls]
     assert names.index("exec") > names.index("front")
     assert ("exec", "type hello") in calls
+
+
+def test_instant_approval_precedes_refocus(monkeypatch):
+    """P1-2 for the instant path: the approval prompt must run while the
+    terminal can still answer, and the target is refocused only AFTER the
+    user says yes — otherwise the approved keystroke lands in the
+    terminal the user just typed into."""
+    from src.desktop import act, ax_tree, focus, host, main, safety
+
+    calls = []
+    monkeypatch.setattr(ax_tree, "resolve_background_pid",
+                        lambda name, launch: 4242)
+    monkeypatch.setattr(act, "_open_app", lambda name, background=False: (True, "ok"))
+    monkeypatch.setattr(host, "is_host_pid", lambda pid: False)
+    monkeypatch.setattr(focus, "make_front_app", lambda: object())
+    monkeypatch.setattr(focus, "bring_to_front",
+                        lambda front, pid: calls.append(("front", pid)) or "activate")
+    monkeypatch.setattr(focus, "frontmost_pid", lambda front: 4242)
+    monkeypatch.setattr(act, "execute",
+                        lambda cmd, tree: calls.append(("exec", cmd.raw)) or (True, "ok"))
+    monkeypatch.setattr(safety, "approval_prompt",
+                        lambda cmd: calls.append(("prompt", cmd.raw)) or True)
+
+    args = type("Args", (), {
+        "goal": "press cmd+delete", "dry_run": False, "background": None,
+        "app": "TextEdit",
+    })()
+    rc = main._run_instant(args.goal, args)
+    assert rc == 0
+    names = [c[0] for c in calls]
+    assert names.index("prompt") < names.index("front") < names.index("exec")
 
 
 def test_instant_input_refuses_host_app(monkeypatch):

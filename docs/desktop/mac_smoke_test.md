@@ -115,6 +115,7 @@ Expected:
 - Before the key is sent, the agent waits for idle, reactivates TextEdit, verifies TextEdit is frontmost, refreshes AX, and re-checks the precondition.
 - `cmd+delete` deletes text in the TextEdit document, not in the terminal prompt.
 - If refocus or verification fails, the command is refused and nothing is typed.
+- The same ordering applies to instant commands: `--app TextEdit "press cmd+delete"` must show the approval prompt BEFORE TextEdit is activated, then refocus TextEdit after `y`. While the prompt waits, the frontmost app must not be TextEdit.
 
 ## 7. Deny stops the action
 

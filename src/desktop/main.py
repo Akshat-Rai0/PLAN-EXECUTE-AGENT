@@ -178,6 +178,8 @@ def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
     else:
         ax_tree = None
 
+    input_pid = None
+    front = None
     if not args.dry_run and needs_target:
         from . import focus, host
         if args.background:
@@ -196,11 +198,6 @@ def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
             return 1
         if not args.background:
             front = focus.make_front_app()
-            how = focus.bring_to_front(front, input_pid) if front else None
-            if how is None:
-                print(f'[main] could not focus "{args.app}" before input',
-                      file=sys.stderr)
-                return 1
 
     if args.dry_run:
         for c in cmds:
@@ -240,6 +237,16 @@ def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
             print(f"  denied: {c.raw}")
             ok_all = False
             continue
+        # Focus AFTER any approval prompt: the user answers in the
+        # terminal, which makes the terminal frontmost — the approved
+        # keystroke must not land there (P1-2 for the instant path).
+        if needs_target and not args.background:
+            how = focus.bring_to_front(front, input_pid) if front else None
+            if how is None or focus.frontmost_pid(front) != input_pid:
+                print(f"  refused: {c.raw} — could not refocus "
+                      f'"{args.app}" before input')
+                ok_all = False
+                continue
         ok, obs = act.execute(c, [])
         print(f"  {'ok' if ok else 'FAIL'}: {c.raw} — {obs}")
         ok_all = ok_all and ok
