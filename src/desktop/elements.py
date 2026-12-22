@@ -120,6 +120,30 @@ def element_summary(tree: list) -> str:
     return "\n".join(lines)
 
 
+def same_element_identity(a: Any, b: Any, tolerance: float = 2.0) -> bool:
+    """True when `b` is still the same element `a` was at planning time.
+
+    Compares normalized role, normalized title, and bounds within `tolerance`
+    points on every edge. Used to abort a batch when an index/title ref now
+    resolves to a different element.
+    """
+    if a is None or b is None:
+        return False
+    if _norm(_get(a, "role", "")) != _norm(_get(b, "role", "")):
+        return False
+    if _norm(_get(a, "title", "")) != _norm(_get(b, "title", "")):
+        return False
+    for key in ("x", "y", "w", "h"):
+        try:
+            av = float(_get(a, key, 0.0) or 0.0)
+            bv = float(_get(b, key, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if abs(av - bv) > tolerance:
+            return False
+    return True
+
+
 def snapshot_hash(tree) -> str:
     rows = sorted(
         (_get(el, "role"), _get(el, "title"), round(_get(el, "x", 0.0)),

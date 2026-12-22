@@ -17,6 +17,9 @@ class Command:
     name: str
     args: list[str]
     raw: str
+    # Planning-time element for *_el verbs: the AXElement the planner saw,
+    # False when the ref did not resolve, None for non-element commands.
+    expected: object = None
 
 
 class Risk(Enum):

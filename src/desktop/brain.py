@@ -175,7 +175,8 @@ def _resume_after_prompt(monitor: InputMonitor, act: Any, cmd: Command | None,
     if act is None or cmd is None:
         return True, fresh_tree
     try:
-        pre_ok, pre_msg = act.precondition_ok(cmd, fresh_tree)
+        pre_ok, pre_msg = act.precondition_ok(
+            cmd, fresh_tree, expected=getattr(cmd, "expected", None))
     except Exception as e:  # noqa: BLE001
         pre_ok, pre_msg = False, f"precondition error: {e}"
     if not pre_ok:
@@ -259,6 +260,27 @@ def _parse_batch(raw: str) -> tuple[str, list[Command]]:
             continue
         cmds.append(cmd)
     return expected, cmds
+
+
+_ELEMENT_VERBS = {"click_el", "double_el", "right_el"}
+
+
+def _stamp_element_expectations(cmds: list[Command], tree: list) -> None:
+    """Record the planning-time element for *_el verbs on each Command.
+
+    `expected` is the AXElement the planner saw, or False when the ref did
+    not resolve — execution must then fail closed instead of clicking whatever
+    the ref happens to match later.
+    """
+    for cmd in cmds:
+        cmd.expected = None
+        if cmd.name in _ELEMENT_VERBS and cmd.args:
+            try:
+                cmd.expected = ax_tree.resolve_element(tree, cmd.args[0])
+            except Exception:  # noqa: BLE001
+                cmd.expected = None
+            if cmd.expected is None:
+                cmd.expected = False
 
 
 def _done_question() -> Question:
@@ -447,6 +469,7 @@ def run_task(goal: str, *, dry_run: bool = False,
             if expected_outcome:
                 _hist(history, f"step{step} EXPECTED: {expected_outcome}")
                 _log(f"step {step} expected: {expected_outcome}")
+            _stamp_element_expectations(cmds, tree)
 
             # -- execute batch ---------------------------------------------
             done_emitted = False
@@ -553,7 +576,9 @@ def run_task(goal: str, *, dry_run: bool = False,
                     except Exception:  # noqa: BLE001
                         pass
                     try:
-                        pre_ok, pre_msg = act.precondition_ok(cmd, fresh_tree)
+                        pre_ok, pre_msg = act.precondition_ok(
+                            cmd, fresh_tree,
+                            expected=getattr(cmd, "expected", None))
                     except Exception as e:  # noqa: BLE001
                         pre_ok, pre_msg = False, f"precondition error: {e}"
                     if not pre_ok:

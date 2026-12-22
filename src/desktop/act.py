@@ -14,7 +14,8 @@ import time
 from typing import Any, Callable
 
 from . import focus
-from .elements import element_candidates, resolve_element
+from .elements import (element_candidates, resolve_element,
+                       same_element_identity)
 from .keymap import KEYCODES, combo_is_valid, parse_key_combo
 from .safety import Command
 
@@ -407,12 +408,16 @@ def _open_app(name: str, *, background: bool | None = None) -> tuple[bool, str]:
     return True, f'open "{name}"' + (" in background" if background else "")
 
 
-def precondition_ok(cmd: Command, tree: list) -> tuple[bool, str]:
+def precondition_ok(cmd: Command, tree: list,
+                    expected: object = None) -> tuple[bool, str]:
     """Re-verify a command is still safe to run against the CURRENT AX tree.
 
-    click_el: element ref must resolve and have sane geometry (w>0, h>0).
-    click_xy/type/key/scroll/wait: nothing to verify -> (True, "").
-    control commands (expected/done/done_batch/ask_user): (True, "control").
+    click_el/double_el/right_el: the ref must resolve to the SAME element the
+    planner saw (`expected`): same role, title, and bounds within tolerance.
+    `expected is False` means the ref did not resolve at planning time, so any
+    resolution now is a different target and must fail. click_xy/type/key/
+    scroll/wait: nothing to verify -> (True, ""). control commands
+    (expected/done/done_batch/ask_user): (True, "control").
     """
     if cmd.name in ("expected", "done", "done_batch", "ask_user"):
         return True, "control"
@@ -428,6 +433,12 @@ def precondition_ok(cmd: Command, tree: list) -> tuple[bool, str]:
                     f'"{getattr(c, "title", "")}"' for c in cands[:5])
                 return False, f"ambiguous element {cmd.args[0]!r}: {names}"
             return False, f"element not found: {cmd.args[0]!r}"
+        if expected is False:
+            return False, (f"element {cmd.args[0]!r} did not resolve at "
+                           "planning time")
+        if expected is not None and not same_element_identity(expected, el):
+            return False, (f"element {cmd.args[0]!r} changed since planning: "
+                           f'now {el.role} "{el.title}"')
         if getattr(el, "w", 0) <= 0 or getattr(el, "h", 0) <= 0:
             return False, f"element has no geometry: {cmd.args[0]!r}"
         return True, (f'{el.role} "{el.title}" '

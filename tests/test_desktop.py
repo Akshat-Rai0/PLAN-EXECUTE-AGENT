@@ -249,7 +249,7 @@ def test_resume_after_prompt_refocuses_and_reruns_precondition(monkeypatch):
     sentinel_tree = ["tree"]
 
     class Act:
-        def precondition_ok(self, cmd, tree):
+        def precondition_ok(self, cmd, tree, expected=None):
             calls["pre"] += 1
             assert tree is sentinel_tree
             return True, "ok"
@@ -278,7 +278,7 @@ def test_resume_after_prompt_fails_closed_without_refocus(monkeypatch):
             return None
 
     class Act:
-        def precondition_ok(self, cmd, tree):
+        def precondition_ok(self, cmd, tree, expected=None):
             raise AssertionError("precondition must not run after refocus fails")
 
     monkeypatch.setattr(brain.focus, "make_front_app", lambda: object())
@@ -467,6 +467,46 @@ def test_brain_collects_targets_for_coordinate_and_focus_keys(monkeypatch):
     ret = safety.parse_command("key return")
     targets = brain._targets_for_command(ret, [], False, None)
     assert targets == [{"role": "AXTextArea", "title": "", "subrole": ""}]
+
+
+def test_element_identity_requires_same_role_title_bounds():
+    from src.desktop import elements
+
+    a = _el(0, "AXButton", "OK", x=10, y=20, w=30, h=10)
+    same = _el(1, "AXButton", "OK", x=11, y=21, w=31, h=11)
+    moved = _el(1, "AXButton", "OK", x=80, y=20, w=30, h=10)
+    renamed = _el(1, "AXButton", "Delete", x=10, y=20, w=30, h=10)
+    other_role = _el(1, "AXStaticText", "OK", x=10, y=20, w=30, h=10)
+    assert elements.same_element_identity(a, same) is True
+    assert elements.same_element_identity(a, moved) is False
+    assert elements.same_element_identity(a, renamed) is False
+    assert elements.same_element_identity(a, other_role) is False
+    assert elements.same_element_identity(a, None) is False
+
+
+def test_precondition_rejects_element_that_changed_since_planning():
+    from src.desktop import act, safety
+
+    planning = [_el(0, "AXButton", "OK", x=10, y=20, w=30, h=10)]
+    current_safe = [_el(0, "AXButton", "OK", x=11, y=20, w=30, h=10)]
+    current_bad = [_el(0, "AXButton", "Delete", x=10, y=20, w=30, h=10)]
+    cmd = safety.parse_command("click_el 0")
+    assert act.precondition_ok(cmd, current_safe,
+                               expected=planning[0])[0] is True
+    ok, msg = act.precondition_ok(cmd, current_bad, expected=planning[0])
+    assert ok is False
+    assert "changed" in msg.lower()
+
+
+def test_brain_stamps_planning_time_element_expectations():
+    from src.desktop import brain, safety
+
+    tree = [_el(0, "AXButton", "OK"), _el(1, "AXButton", "Send")]
+    ok_cmd = safety.parse_command("click_el 0")
+    missing_cmd = safety.parse_command("click_el 9")
+    brain._stamp_element_expectations([ok_cmd, missing_cmd], tree)
+    assert ok_cmd.expected is tree[0]
+    assert missing_cmd.expected is False
 
 
 def test_host_blocks_input_to_host_pid(monkeypatch):
