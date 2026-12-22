@@ -122,21 +122,26 @@ def valid_app_name(name: str) -> bool:
     return True
 
 
+# Commands whose remainder is free text: `#` is data, never a comment.
+_FREE_TEXT_COMMANDS = {"type", "click_el", "double_el", "right_el",
+                       "open", "ask_user", "expected"}
+
+
 def parse_command(line: str) -> Command | None:
     """Parse one planner command line. Returns None for blank/unrecognized lines.
 
     `EXPECTED:`, `done`, `done_batch`, `ask_user` are control commands and still
     produce Command objects. For `type`, the full remainder is kept as one arg
     (may contain spaces); all other commands split on whitespace.
+
+    `#` starts a comment only for non-free-text commands (e.g. after a
+    numeric `click_xy`); inside type/element/open/ask_user/EXPECTED text it
+    is preserved verbatim.
     """
     if not line:
         return None
     raw = line.strip()
     if not raw or raw.startswith("#"):
-        return None
-    if "#" in raw:
-        raw = raw.split("#", 1)[0].rstrip()
-    if not raw:
         return None
 
     lowered = raw.lower()
@@ -153,7 +158,10 @@ def parse_command(line: str) -> Command | None:
     if name is None:
         return None
 
-    rest = raw[len(name):].strip()
+    rest = raw[len(name):]
+    if name not in _FREE_TEXT_COMMANDS and "#" in rest:
+        rest = rest.split("#", 1)[0]
+    rest = rest.strip()
     if name in ("type", "click_el", "double_el", "right_el",
                 "open") or name in CONTROL_COMMANDS:
         # type/click_el/open keep the full remainder as one arg (text may

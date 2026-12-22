@@ -92,6 +92,39 @@ def test_parse_command_rejects(line):
         assert safety.classify(c) is safety.Risk.BLOCKED
 
 
+def test_hash_and_case_preserved_in_free_text():
+    from src.desktop import safety
+
+    c = safety.parse_command("type C# is great")
+    assert c is not None and c.args == ["C# is great"]
+    assert c.raw == "type C# is great"
+
+    c = safety.parse_command("EXPECTED: ship C# support")
+    assert c is not None and c.args == ["ship C# support"]
+
+    c = safety.parse_command("ask_user which C# file?")
+    assert c is not None and c.args == ["which C# file?"]
+
+    c = safety.parse_command("click_el Save #draft")
+    assert c is not None and c.args == ["Save #draft"]
+
+    # A comment after a numeric command may still be stripped.
+    c = safety.parse_command("click_xy 1 2  # click the button")
+    assert c is not None and c.args == ["1", "2"]
+    c = safety.parse_command("wait 2 # settle")
+    assert c is not None and c.args == ["2"]
+
+
+def test_instant_type_preserves_case_and_hash():
+    from src.desktop import instant
+
+    assert instant.match_instant("type Hello World") == \
+        ["type Hello World"]
+    assert instant.match_instant("type C# is great") == \
+        ["type C# is great"]
+    assert instant.match_instant("Open TextEdit") == ['open "TextEdit"']
+
+
 def test_comment_stripped():
     c = safety.parse_command("click_xy 1 2  # click the button")
     assert c is not None and c.name == "click_xy"
