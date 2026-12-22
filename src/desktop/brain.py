@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -467,6 +468,14 @@ def run_task(goal: str, *, dry_run: bool = False,
             _hist(history, f'background target unavailable: "{background_app}"')
             return {"status": "needs_user", "steps": steps, "history": history}
 
+        # P4-5: the early-done decider call is read-only, so it runs on a
+        # daemon thread while the NEXT plan_next call is in flight (freefall
+        # overlaps verification with planning). The verdict is joined before
+        # any command from the new plan may execute; if done, the fresh plan
+        # is discarded — which is why a successful task can cost one extra
+        # planner call.
+        pending_early = None  # (thread, result_box, step_submitted)
+
         while steps < max_steps and status is None:
             # -- pause-on-input gate (not counted as a step) ---------------
             if not background:
@@ -539,6 +548,25 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if consecutive_failed > MAX_CONSECUTIVE_FAILED:
                     status = "stuck"
                 continue
+
+            # -- early-done verdict from the previous step -----------------
+            # The decider ran concurrently with this plan_next call. Join it
+            # now — no command from the new plan may run before the verdict.
+            # If the goal is already done, discard the plan and stop.
+            if pending_early is not None:
+                p_thread, p_box, p_step = pending_early
+                pending_early = None
+                p_thread.join()
+                p_prob = p_box.get("probability")
+                if p_prob is not None and p_prob >= EARLY_DONE_THRESHOLD:
+                    _hist(history, f"step{step} early done verified "
+                                  f"(p={p_prob:.2f}, checked during planning)")
+                    _log(f"step {step} early done verified p={p_prob:.2f}")
+                    status = "done"
+                    break
+                if "error" in p_box:
+                    _hist(history, f"step{p_step} early-decider error: "
+                                  f"{p_box['error']}")
 
             # -- stale-plan check (freefall _replan_watch, synchronous) ----
             # The screen may have changed while the planner was thinking
@@ -942,37 +970,42 @@ def run_task(goal: str, *, dry_run: bool = False,
                                   f"(p={anom_prob:.2f}) — replanning")
                     batch_failed = True
 
-            # -- early done verification ------------------------------------
+            # -- early done verification (concurrent, P4-5) -----------------
             # The planner often fails to say `done` even when the goal is
-            # visibly achieved. Ask the decider about the whole task while
-            # the screenshot still shows the result (freefall does the same
-            # with early_done_threshold, concurrently with the next turn).
+            # visibly achieved. Submit the read-only decider check on a
+            # daemon thread; its verdict is collected after the NEXT
+            # plan_next call returns, hiding the decider latency behind
+            # planning (freefall does the same with early_done_threshold).
             if (status is None and executed and not dry_run
-                    and not done_emitted and not ask_emitted):
+                    and not done_emitted and not ask_emitted
+                    and pending_early is None):
                 try:
                     post_tree = ax_tree.get_ax_tree(
                         pid=target_pid if background else None)
                 except Exception:  # noqa: BLE001
                     post_tree = []
-                try:
-                    eanswers = decide.decide({
-                        "goal": goal,
-                        "expected_outcome": expected_outcome or goal,
-                        "commands_executed": executed[-10:],
-                        "ax_elements_text": _decider_ax_text(post_tree),
-                        "history_tail": history[-5:],
-                        "_screenshot_path": latest_frame.path,
-                    }, [_done_question()])
-                except Exception as e:  # noqa: BLE001
-                    _hist(history, f"step{step} early-decider error: {e}")
-                    eanswers = {}
-                done_p = getattr(eanswers.get("done"), "probability", None) or 0.0
-                if done_p >= EARLY_DONE_THRESHOLD:
-                    _hist(history, f"step{step} early done verified "
-                                  f"(p={done_p:.2f})")
-                    _log(f"step {step} early done verified p={done_p:.2f}")
-                    status = "done"
-                    break
+                estate = {
+                    "goal": goal,
+                    "expected_outcome": expected_outcome or goal,
+                    "commands_executed": list(executed[-10:]),
+                    "ax_elements_text": _decider_ax_text(post_tree),
+                    "history_tail": list(history[-5:]),
+                    "_screenshot_path": latest_frame.path,
+                }
+                box: dict[str, Any] = {}
+
+                def _early_done_check(state=estate, out=box):
+                    try:
+                        ea = decide.decide(state, [_done_question()])
+                        out["probability"] = getattr(
+                            ea.get("done"), "probability", None)
+                    except Exception as e:  # noqa: BLE001
+                        out["error"] = e
+
+                p_thread = threading.Thread(
+                    target=_early_done_check, daemon=True)
+                p_thread.start()
+                pending_early = (p_thread, box, step)
 
             # -- repeated-step guard bookkeeping ----------------------------
             # A repeat only counts when the screen did NOT change: the same

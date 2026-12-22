@@ -1347,6 +1347,109 @@ def test_run_task_fake_e2e(tmp_path, monkeypatch):
     assert any("done" in h for h in result["history"])
 
 
+def test_early_done_verdict_overlaps_next_plan(tmp_path, monkeypatch):
+    """P4-5: the early-done decider runs concurrently with the next
+    plan_next call; a done verdict discards the fresh plan before any of
+    its commands execute."""
+    import threading
+
+    if not HAS_MAC_AX:
+        _install_ax_stubs(monkeypatch)
+    from src.desktop import brain
+
+    class Monitor:
+        available = False
+        user_active = False
+        stop_requested = False
+
+        def start(self):
+            pass
+
+        def clear_stop(self):
+            pass
+
+        def wait_if_paused(self, timeout=0.2):
+            pass
+
+        def note_synthetic(self, x, y):
+            pass
+
+        def stop(self):
+            pass
+
+    class Act:
+        executed = []
+
+        def set_synthetic_hook(self, fn):
+            pass
+
+        def clear_target_pid(self):
+            pass
+
+        def release_all(self):
+            return False
+
+        def precondition_ok(self, cmd, tree, expected=None):
+            return True, "ok"
+
+        def execute(self, cmd, tree):
+            self.executed.append(cmd.raw)
+            return True, "ok"
+
+    fake_act = Act()
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    _make_jpegs(frames, n=2)
+
+    plans = iter([
+        "EXPECTED: step one\nwait 0.01\n",
+        "EXPECTED: step two\ntype should-not-run\n",
+    ])
+    plan_calls = []
+    decider_started = threading.Event()
+    plan_returned = threading.Event()
+
+    def fake_plan_next(*args, **kwargs):
+        plan_calls.append(1)
+        raw = next(plans)
+        if len(plan_calls) == 2:
+            # The early-done check from step 1 must already be running.
+            assert decider_started.wait(timeout=5)
+            plan_returned.set()
+        return raw
+
+    def fake_decide(state, questions):
+        decider_started.set()
+        # A slow verifier: only answers after planning has finished, which
+        # is exactly the latency the overlap is meant to hide.
+        assert plan_returned.wait(timeout=5)
+
+        class Ans:
+            probability = 0.95
+
+        return {"done": Ans()}
+
+    monkeypatch.setattr(brain, "InputMonitor", Monitor)
+    monkeypatch.setattr(brain, "_load_act", lambda: fake_act)
+    monkeypatch.setattr(brain.ax_tree, "get_ax_tree", lambda **kwargs: [])
+    monkeypatch.setattr(brain.ax_tree, "focused_element_info",
+                        lambda **kwargs: None)
+    monkeypatch.setattr(brain.planner, "plan_next", fake_plan_next)
+    monkeypatch.setattr(brain.decide, "decide", fake_decide)
+
+    capture.set_frame_source(capture.ReplaySource(str(frames)))
+    try:
+        result = brain.run_task("fake goal", dry_run=False, max_steps=5,
+                                work_dir=str(tmp_path / "work"))
+    finally:
+        capture.set_frame_source(None)
+
+    assert result["status"] == "done"
+    assert any("early done verified" in h for h in result["history"])
+    # The step-2 plan was discarded: its `type` never reached the executor.
+    assert not any("should-not-run" in e for e in fake_act.executed)
+
+
 def test_background_global_shortcut_refuses_rest_of_turn(tmp_path, monkeypatch):
     """Background mode refuses a system shortcut before later input runs."""
     if not HAS_MAC_AX:
