@@ -1,0 +1,3 @@
+EXPECTED: try a destructive quit shortcut
+key cmd+delete
+done
