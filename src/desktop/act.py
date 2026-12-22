@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
+from . import focus
 from .keymap import KEYCODES, combo_is_valid, parse_key_combo
 from .safety import Command
 
@@ -95,12 +96,7 @@ def _post(event: Any) -> None:
 def _dest_pid() -> int | None:
     if _TARGET_PID is not None:
         return _TARGET_PID
-    try:
-        from Cocoa import NSWorkspace
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        return app.processIdentifier() if app else None
-    except Exception:
-        return None
+    return focus.frontmost_pid()
 
 
 def _target_window_id(pid: int, x: float, y: float) -> int | None:

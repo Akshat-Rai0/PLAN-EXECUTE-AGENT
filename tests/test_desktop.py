@@ -162,6 +162,139 @@ def test_do_key_uses_shared_parser_and_preserves_cmd_minus(monkeypatch):
     assert pressed == []
 
 
+def test_front_pid_reads_launchservices_not_nsworkspace(monkeypatch):
+    from src.desktop import focus
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[-1] == "front":
+            return type("P", (), {"stdout": "ASN:0x123-456\n"})()
+        return type("P", (), {"stdout": '"pid" = 4242;\n'})()
+
+    monkeypatch.setattr(focus.subprocess, "run", fake_run)
+    assert focus.frontmost_pid() == 4242
+    assert calls[0][:2] == ["/usr/bin/lsappinfo", "front"]
+    assert calls[1][:3] == ["/usr/bin/lsappinfo", "info", "-only"]
+
+
+class _FakeFrontApp:
+    def __init__(self, pids, activate=True, open_ok=False):
+        self.pids = list(pids)
+        self.activate_ok = activate
+        self.open_ok = open_ok
+        self.activated = []
+        self.opened = []
+
+    def front_pid(self):
+        if self.pids:
+            return self.pids.pop(0)
+        return 999
+
+    def activate(self, pid):
+        self.activated.append(pid)
+        return self.activate_ok
+
+    def open_app(self, pid):
+        self.opened.append(pid)
+        return self.open_ok
+
+
+def test_bring_to_front_waits_for_readback():
+    from src.desktop import focus
+
+    front = _FakeFrontApp([999, 4242])
+    assert focus.bring_to_front(front, 4242, timeout_s=0.2, poll_s=0.01,
+                                sleep=lambda _: None) == "activate"
+    assert front.activated == [4242]
+
+
+def test_bring_to_front_fails_closed_when_never_front():
+    from src.desktop import focus
+
+    front = _FakeFrontApp([999], activate=False, open_ok=False)
+    assert focus.bring_to_front(front, 4242, timeout_s=0.05, poll_s=0.01,
+                                sleep=lambda _: None) is None
+    assert front.activated == [4242]
+    assert front.opened == [4242]
+
+
+def test_ax_tree_frontmost_helpers_use_focus_module(monkeypatch):
+    from src.desktop import ax_tree, focus
+
+    monkeypatch.setattr(focus, "frontmost_app_name", lambda: "TextEdit")
+    monkeypatch.setattr(focus, "frontmost_pid", lambda: 4242)
+    assert ax_tree.get_focused_app() == "TextEdit"
+
+
+def test_dest_pid_uses_launchservices_front_pid(monkeypatch):
+    from src.desktop import act, focus
+
+    monkeypatch.setattr(act, "_TARGET_PID", None)
+    monkeypatch.setattr(focus, "frontmost_pid", lambda: 4242)
+    assert act._dest_pid() == 4242
+
+
+def test_resume_after_prompt_refocuses_and_reruns_precondition(monkeypatch):
+    from src.desktop import brain, safety
+
+    class Monitor:
+        user_active = False
+
+        def wait_if_paused(self, _):
+            return None
+
+    calls = {"pre": 0, "tree": 0, "front": 0}
+    sentinel_tree = ["tree"]
+
+    class Act:
+        def precondition_ok(self, cmd, tree):
+            calls["pre"] += 1
+            assert tree is sentinel_tree
+            return True, "ok"
+
+    monkeypatch.setattr(brain.focus, "make_front_app", lambda: object())
+    monkeypatch.setattr(brain.focus, "bring_to_front",
+                        lambda front, pid: calls.__setitem__("front", pid) or "activate")
+    monkeypatch.setattr(brain.ax_tree, "get_ax_tree",
+                        lambda pid=None: calls.__setitem__("tree", pid) or sentinel_tree)
+
+    ok, tree = brain._resume_after_prompt(
+        Monitor(), Act(), safety.parse_command("type hi"), 4242,
+        history=[], step=3)
+    assert ok is True
+    assert tree is sentinel_tree
+    assert calls == {"pre": 1, "tree": 4242, "front": 4242}
+
+
+def test_resume_after_prompt_fails_closed_without_refocus(monkeypatch):
+    from src.desktop import brain, safety
+
+    class Monitor:
+        user_active = False
+
+        def wait_if_paused(self, _):
+            return None
+
+    class Act:
+        def precondition_ok(self, cmd, tree):
+            raise AssertionError("precondition must not run after refocus fails")
+
+    monkeypatch.setattr(brain.focus, "make_front_app", lambda: object())
+    monkeypatch.setattr(brain.focus, "bring_to_front", lambda front, pid: None)
+    monkeypatch.setattr(brain.ax_tree, "get_ax_tree",
+                        lambda pid=None: (_ for _ in ()).throw(AssertionError()))
+
+    history = []
+    ok, tree = brain._resume_after_prompt(
+        Monitor(), Act(), safety.parse_command("type hi"), 4242,
+        history=history, step=3)
+    assert ok is False
+    assert tree is None
+    assert any("could not refocus" in entry for entry in history)
+
+
 @pytest.mark.parametrize("line", [
     "key cmd+space", "key cmd+option+space", "key cmd+tab",
     "key cmd+shift+tab", "key command+opt+space",

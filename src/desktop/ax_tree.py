@@ -7,17 +7,34 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ApplicationServices import (
-    AXIsProcessTrusted,
-    AXUIElementCopyAttributeValue,
-    AXUIElementCreateApplication,
-    AXUIElementPerformAction,
-    AXValueGetValue,
-    kAXErrorSuccess,
-    kAXValueCGPointType,
-    kAXValueCGSizeType,
-)
-from Cocoa import NSWorkspace
+from . import focus
+
+_AS = None
+_COCOA = None
+
+
+def _as():
+    global _AS
+    if _AS is None:
+        import ApplicationServices as module
+        _AS = module
+    return _AS
+
+
+def _cocoa():
+    global _COCOA
+    if _COCOA is None:
+        import Cocoa as module
+        _COCOA = module
+    return _COCOA
+
+
+def _trusted() -> bool:
+    try:
+        return bool(_as().AXIsProcessTrusted())
+    except Exception:
+        return False
+
 
 INTERACTIVE_ROLES = {
     "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField",
@@ -47,8 +64,8 @@ class AXElement:
 def _ax(element, attr: str):
     """Copy an AX attribute, returning (value, error). Never raises."""
     try:
-        err, value = AXUIElementCopyAttributeValue(element, attr, None)
-        if err != kAXErrorSuccess:
+        err, value = _as().AXUIElementCopyAttributeValue(element, attr, None)
+        if err != _as().kAXErrorSuccess:
             return None, err
         return value, err
     except Exception:
@@ -77,14 +94,16 @@ def _geometry(element) -> tuple[float, float, float, float]:
     x = y = w = h = 0.0
     if pos is not None:
         try:
-            ok, pt = AXValueGetValue(pos, kAXValueCGPointType, None)
+            ok, pt = _as().AXValueGetValue(
+                pos, _as().kAXValueCGPointType, None)
             if ok:
                 x, y = float(pt.x), float(pt.y)
         except Exception:
             pass
     if size is not None:
         try:
-            ok, sz = AXValueGetValue(size, kAXValueCGSizeType, None)
+            ok, sz = _as().AXValueGetValue(
+                size, _as().kAXValueCGSizeType, None)
             if ok:
                 w, h = float(sz.width), float(sz.height)
         except Exception:
@@ -105,13 +124,7 @@ def _actions(element) -> list[str]:
 
 
 def get_focused_app() -> str:
-    try:
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is None:
-            return ""
-        return app.localizedName() or ""
-    except Exception:
-        return ""
+    return focus.frontmost_app_name() or ""
 
 
 def app_name_key(name: str) -> str:
@@ -129,7 +142,7 @@ def pid_for_app(name: str) -> int | None:
         return None
     try:
         matches = []
-        for app in NSWorkspace.sharedWorkspace().runningApplications():
+        for app in _cocoa().NSWorkspace.sharedWorkspace().runningApplications():
             localized = app.localizedName() or ""
             if app_name_key(localized) == want:
                 pid = app.processIdentifier()
@@ -194,17 +207,13 @@ def resolve_background_pid(
 
 def get_ax_tree(max_nodes: int = 80,
                 pid: int | None = None) -> list[AXElement]:
-    if not AXIsProcessTrusted():
+    if not _trusted():
         return []
     if pid is None:
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is None:
+        pid = focus.frontmost_pid()
+        if pid is None:
             return []
-        try:
-            pid = app.processIdentifier()
-        except Exception:
-            return []
-    app_el = AXUIElementCreateApplication(pid)
+    app_el = _as().AXUIElementCreateApplication(pid)
 
     roots = []
     focused, _ = _ax(app_el, "AXFocusedWindow")
@@ -271,17 +280,13 @@ def focused_element_info(pid: int | None = None) -> dict | None:
     the subrole 'AXSecureTextField' is the reliable signal, not the role.
     Returns None when AX is unavailable or nothing is focused.
     """
-    if not AXIsProcessTrusted():
+    if not _trusted():
         return None
     if pid is None:
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is None:
+        pid = focus.frontmost_pid()
+        if pid is None:
             return None
-        try:
-            pid = app.processIdentifier()
-        except Exception:
-            return None
-    app_el = AXUIElementCreateApplication(pid)
+    app_el = _as().AXUIElementCreateApplication(pid)
     focused, _ = _ax(app_el, "AXFocusedUIElement")
     if focused is None:
         return None
@@ -305,7 +310,8 @@ def press_element(el: AXElement) -> bool:
     if ref is None:
         return False
     try:
-        return AXUIElementPerformAction(ref, "AXPress") == kAXErrorSuccess
+        return _as().AXUIElementPerformAction(
+            ref, "AXPress") == _as().kAXErrorSuccess
     except Exception:
         return False
 

@@ -11,7 +11,8 @@ import tempfile
 import time
 from typing import Any
 
-from . import ax_tree, capture, decide, input_monitor, notes, planner, safety
+from . import (ax_tree, capture, decide, focus, input_monitor, notes,
+               planner, safety)
 from .decide import Question
 from .input_monitor import InputMonitor
 from .planner import PlannerExhausted
@@ -60,6 +61,59 @@ def _wait_for_user(monitor: InputMonitor) -> None:
     while monitor.user_active:
         monitor.wait_if_paused(0.5)
     _log("user idle — resuming")
+
+
+def _prompt_target_pid(background: bool, target_pid: int | None) -> int | None:
+    if background:
+        return target_pid
+    return focus.frontmost_pid()
+
+
+def _resume_after_prompt(monitor: InputMonitor, act: Any, cmd: Command | None,
+                         pid: int | None, *, history: list[str], step: int
+                         ) -> tuple[bool, Any]:
+    """After a terminal prompt, put the target app back in front.
+
+    Returns (ok, fresh_tree). Any failure is fail-closed: the caller must not
+    send the pending keyboard/pointer input.
+    """
+    if pid is None:
+        _hist(history, f"step{step} refused: no target pid before prompt")
+        return False, None
+    try:
+        monitor.wait_if_paused(0.2)
+        _wait_for_user(monitor)
+    except Exception:  # noqa: BLE001
+        pass
+    if monitor.user_active:
+        _hist(history, f"step{step} refused: user still active after prompt")
+        return False, None
+
+    front = focus.make_front_app()
+    if front is None:
+        _hist(history, f"step{step} refused: front-app reader unavailable")
+        return False, None
+    how = focus.bring_to_front(front, pid)
+    if how is None:
+        _hist(history, f"step{step} refused: could not refocus pid {pid}")
+        return False, None
+
+    try:
+        fresh_tree = ax_tree.get_ax_tree(pid=pid)
+    except Exception as e:  # noqa: BLE001
+        _hist(history, f"step{step} refused: AX refresh failed: {e}")
+        return False, None
+    if act is None or cmd is None:
+        return True, fresh_tree
+    try:
+        pre_ok, pre_msg = act.precondition_ok(cmd, fresh_tree)
+    except Exception as e:  # noqa: BLE001
+        pre_ok, pre_msg = False, f"precondition error: {e}"
+    if not pre_ok:
+        _hist(history, f"step{step} refused: post-prompt precondition "
+                      f"failed: {pre_msg}")
+        return False, None
+    return True, fresh_tree
 
 
 def _settle(frame, work_dir: str, timeout: float = 1.5):
@@ -357,9 +411,15 @@ def run_task(goal: str, *, dry_run: bool = False,
                     if dry_run:
                         _hist(history, f"step{step} [dry-run] would ask user: {q}")
                     else:
+                        prompt_pid = _prompt_target_pid(background, target_pid)
                         ans = _ask_human(f"agent asks: {q}")
                         _hist(history,
                               f"step{step} ask_user → user said: {ans[:200]}")
+                        resumed, _ = _resume_after_prompt(
+                            monitor, act, None, prompt_pid,
+                            history=history, step=step)
+                        if not resumed:
+                            status = "needs_user"
                     break  # replan with the answer / fresh screen
 
                 # action command
@@ -430,8 +490,31 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} {cmd.raw} → "
                                       "would need approval (dry-run)")
                         continue
+                    prompt_pid = _prompt_target_pid(background, target_pid)
+                    if prompt_pid is None:
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "no target pid before prompt")
+                        batch_failed = True
+                        break
                     if not safety.approval_prompt(cmd):
                         _hist(history, f"step{step} {cmd.raw} → approval denied")
+                        continue
+                    resumed, resumed_tree = _resume_after_prompt(
+                        monitor, act, cmd, prompt_pid,
+                        history=history, step=step)
+                    if not resumed:
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "target not restored after prompt")
+                        batch_failed = True
+                        break
+                    if resumed_tree is not None:
+                        fresh_tree = resumed_tree
+                    risk = safety.classify(
+                        cmd, fresh_tree,
+                        pid=target_pid if background else prompt_pid)
+                    if risk is Risk.BLOCKED:
+                        _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
+                        _log(f"step {step} blocked after refocus: {cmd.raw}")
                         continue
 
                 # Only commands that will actually run consume batch slots —
@@ -479,6 +562,9 @@ def run_task(goal: str, *, dry_run: bool = False,
                     break  # batch incomplete → planner replans
                 if safety.is_layout_changing(cmd):
                     break  # batch ends after a layout-changing action
+
+            if status is not None:
+                break
 
             if not executed and not done_emitted and not ask_emitted:
                 batch_failed = True
@@ -586,6 +672,7 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} [dry-run] decider would "
                                       f"need user ({needs_choice})")
                     else:
+                        prompt_pid = _prompt_target_pid(background, target_pid)
                         ans = _ask_human(
                             f"decider says the agent needs you "
                             f"({needs_choice}). Context: goal={goal!r} "
@@ -593,7 +680,12 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} needs_user={needs_choice} "
                                       f"→ user said: {ans[:200]}")
                         if needs_choice == "approval":
-                            pass  # user answered inline → keep going
+                            resumed, _ = _resume_after_prompt(
+                                monitor, act, None, prompt_pid,
+                                history=history, step=step)
+                            if not resumed:
+                                status = "needs_user"
+                                break
                         else:
                             status = "needs_user"
                             break
