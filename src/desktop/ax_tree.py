@@ -2,22 +2,39 @@
 
 from __future__ import annotations
 
-import hashlib
 import time
-from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Callable
 
-from ApplicationServices import (
-    AXIsProcessTrusted,
-    AXUIElementCopyAttributeValue,
-    AXUIElementCreateApplication,
-    AXUIElementPerformAction,
-    AXValueGetValue,
-    kAXErrorSuccess,
-    kAXValueCGPointType,
-    kAXValueCGSizeType,
-)
-from Cocoa import NSWorkspace
+from . import focus
+from .elements import (AXElement, element_summary, resolve_element,
+                       snapshot_hash)
+
+_AS = None
+_COCOA = None
+
+
+def _as():
+    global _AS
+    if _AS is None:
+        import ApplicationServices as module
+        _AS = module
+    return _AS
+
+
+def _cocoa():
+    global _COCOA
+    if _COCOA is None:
+        import Cocoa as module
+        _COCOA = module
+    return _COCOA
+
+
+def _trusted() -> bool:
+    try:
+        return bool(_as().AXIsProcessTrusted())
+    except Exception:
+        return False
+
 
 INTERACTIVE_ROLES = {
     "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXSearchField",
@@ -27,28 +44,11 @@ INTERACTIVE_ROLES = {
 }
 
 
-@dataclass
-class AXElement:
-    index: int
-    role: str
-    title: str
-    x: float
-    y: float
-    w: float
-    h: float
-    actions: list[str] = field(default_factory=list)
-    pid: int | None = None
-    subrole: str = ""
-    # Raw AXUIElement — only valid while the source app is alive; use
-    # immediately (press_element) and never persist across steps.
-    ref: Any = None
-
-
 def _ax(element, attr: str):
     """Copy an AX attribute, returning (value, error). Never raises."""
     try:
-        err, value = AXUIElementCopyAttributeValue(element, attr, None)
-        if err != kAXErrorSuccess:
+        err, value = _as().AXUIElementCopyAttributeValue(element, attr, None)
+        if err != _as().kAXErrorSuccess:
             return None, err
         return value, err
     except Exception:
@@ -71,20 +71,33 @@ def _as_list(value) -> list:
         return []
 
 
+def _element_pid(el) -> int | None:
+    """Real owning pid via AXUIElementGetPid; None when unavailable."""
+    try:
+        err, pid = _as().AXUIElementGetPid(el, None)
+        if err == _as().kAXErrorSuccess and isinstance(pid, int):
+            return pid
+    except Exception:
+        pass
+    return None
+
+
 def _geometry(element) -> tuple[float, float, float, float]:
     pos, _ = _ax(element, "AXPosition")
     size, _ = _ax(element, "AXSize")
     x = y = w = h = 0.0
     if pos is not None:
         try:
-            ok, pt = AXValueGetValue(pos, kAXValueCGPointType, None)
+            ok, pt = _as().AXValueGetValue(
+                pos, _as().kAXValueCGPointType, None)
             if ok:
                 x, y = float(pt.x), float(pt.y)
         except Exception:
             pass
     if size is not None:
         try:
-            ok, sz = AXValueGetValue(size, kAXValueCGSizeType, None)
+            ok, sz = _as().AXValueGetValue(
+                size, _as().kAXValueCGSizeType, None)
             if ok:
                 w, h = float(sz.width), float(sz.height)
         except Exception:
@@ -105,13 +118,7 @@ def _actions(element) -> list[str]:
 
 
 def get_focused_app() -> str:
-    try:
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is None:
-            return ""
-        return app.localizedName() or ""
-    except Exception:
-        return ""
+    return focus.frontmost_app_name() or ""
 
 
 def app_name_key(name: str) -> str:
@@ -129,7 +136,7 @@ def pid_for_app(name: str) -> int | None:
         return None
     try:
         matches = []
-        for app in NSWorkspace.sharedWorkspace().runningApplications():
+        for app in _cocoa().NSWorkspace.sharedWorkspace().runningApplications():
             localized = app.localizedName() or ""
             if app_name_key(localized) == want:
                 pid = app.processIdentifier()
@@ -194,17 +201,13 @@ def resolve_background_pid(
 
 def get_ax_tree(max_nodes: int = 80,
                 pid: int | None = None) -> list[AXElement]:
-    if not AXIsProcessTrusted():
+    if not _trusted():
         return []
     if pid is None:
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is None:
+        pid = focus.frontmost_pid()
+        if pid is None:
             return []
-        try:
-            pid = app.processIdentifier()
-        except Exception:
-            return []
-    app_el = AXUIElementCreateApplication(pid)
+    app_el = _as().AXUIElementCreateApplication(pid)
 
     roots = []
     focused, _ = _ax(app_el, "AXFocusedWindow")
@@ -216,29 +219,34 @@ def get_ax_tree(max_nodes: int = 80,
             roots.append(w)
 
     out: list[AXElement] = []
-    seen: set[int] = set()
+    # De-dupe by element equality/hash, not id(): PyObjC can hand back a new
+    # wrapper for the same AXUIElement on each attribute read, so id() both
+    # misses real duplicates and (worse) never matches across reads.
+    seen: set = set()
 
     def walk(el, depth: int) -> None:
         if len(out) >= max_nodes or depth > 40:
             return
         try:
-            eid = id(el)
+            if el in seen:
+                return
+            seen.add(el)
         except Exception:
-            eid = id(object())
-        if eid in seen:
-            return
-        seen.add(eid)
+            pass
 
         role = _ax_str(el, "AXRole")
         actions = _actions(el)
         interactive = role in INTERACTIVE_ROLES or "AXPress" in actions
         if interactive and len(out) < max_nodes:
             title = ""
-            for attr in ("AXTitle", "AXDescription", "AXValue"):
+            for attr in ("AXTitle", "AXDescription"):
                 t = _ax_str(el, attr)
                 if t:
                     title = t
                     break
+            value = _ax_str(el, "AXValue")[:500]
+            if not title:
+                title = value[:60]
             title = title[:60]
             x, y, w, h = _geometry(el)
             out.append(AXElement(
@@ -246,17 +254,21 @@ def get_ax_tree(max_nodes: int = 80,
                 x=x, y=y, w=w, h=h, actions=actions,
                 pid=pid if isinstance(pid, int) else None,
                 subrole=_ax_str(el, "AXSubrole"),
+                value=value,
                 ref=el,
             ))
 
-        children = []
-        for attr in ("AXChildren", "AXVisibleChildren"):
-            kids, _ = _ax(el, attr)
-            children.extend(_as_list(kids))
-        if children:
-            for child in children:
-                if child is not None:
-                    walk(child, depth + 1)
+        # AXChildren is the full child list; AXVisibleChildren is a subset.
+        # Reading both double-counts every element — prefer children and
+        # only fall back when an app exposes nothing else.
+        kids, _ = _ax(el, "AXChildren")
+        children = _as_list(kids)
+        if not children:
+            kids, _ = _ax(el, "AXVisibleChildren")
+            children = _as_list(kids)
+        for child in children:
+            if child is not None:
+                walk(child, depth + 1)
 
     for root in roots:
         if root is not None:
@@ -271,17 +283,13 @@ def focused_element_info(pid: int | None = None) -> dict | None:
     the subrole 'AXSecureTextField' is the reliable signal, not the role.
     Returns None when AX is unavailable or nothing is focused.
     """
-    if not AXIsProcessTrusted():
+    if not _trusted():
         return None
     if pid is None:
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is None:
+        pid = focus.frontmost_pid()
+        if pid is None:
             return None
-        try:
-            pid = app.processIdentifier()
-        except Exception:
-            return None
-    app_el = AXUIElementCreateApplication(pid)
+    app_el = _as().AXUIElementCreateApplication(pid)
     focused, _ = _ax(app_el, "AXFocusedUIElement")
     if focused is None:
         return None
@@ -298,6 +306,124 @@ def focused_element_info(pid: int | None = None) -> dict | None:
     }
 
 
+def _describe_hit(el, pid: int | None) -> AXElement:
+    title = ""
+    for attr in ("AXTitle", "AXDescription", "AXValue"):
+        t = _ax_str(el, attr)
+        if t:
+            title = t[:60]
+            break
+    x, y, w, h = _geometry(el)
+    return AXElement(
+        index=-1, role=_ax_str(el, "AXRole") or "AXUnknown",
+        title=title, x=x, y=y, w=w, h=h, actions=[],
+        # Real owner pid — a hit test returns whatever app is physically at
+        # the point, which on multi-Space desktops can be a different app.
+        # Falls back to the caller's pid only when AXUIElementGetPid fails.
+        pid=_element_pid(el) or (pid if isinstance(pid, int) else None),
+        subrole=_ax_str(el, "AXSubrole"), ref=el,
+    )
+
+
+def _copy_element_at_position(system_wide, x: float, y: float):
+    try:
+        err, el = _as().AXUIElementCopyElementAtPosition(
+            system_wide, float(x), float(y), None)
+        if err == _as().kAXErrorSuccess:
+            return el
+    except Exception:
+        pass
+    return None
+
+
+def element_chain(x: float, y: float, depth: int = 4,
+                  pid: int | None = None) -> list[AXElement]:
+    """Elements under a screen point: hit element plus up to `depth` parents.
+
+    Used to screen coordinate clicks/drags/holds before they run. Returns an
+    empty list when AX is unavailable or the hit test fails — callers must
+    treat that as unknown and ask.
+    """
+    if not _trusted():
+        return []
+    try:
+        system_wide = _as().AXUIElementCreateSystemWide()
+    except Exception:
+        return []
+    hit = _copy_element_at_position(system_wide, x, y)
+    if hit is None:
+        return []
+    out = []
+    current = hit
+    for _ in range(depth + 1):
+        if current is None:
+            break
+        out.append(_describe_hit(current, pid))
+        parent, _ = _ax(current, "AXParent")
+        current = parent
+    return out
+
+
+def default_button_info(pid: int | None = None) -> dict | None:
+    """The focused window's AXDefaultButton, for return/space screening."""
+    if not _trusted():
+        return None
+    if pid is None:
+        pid = focus.frontmost_pid()
+        if pid is None:
+            return None
+    app_el = _as().AXUIElementCreateApplication(pid)
+    window, _ = _ax(app_el, "AXFocusedWindow")
+    if window is None:
+        windows, _ = _ax(app_el, "AXWindows")
+        windows = _as_list(windows)
+        window = windows[0] if windows else None
+    if window is None:
+        return None
+    button, _ = _ax(window, "AXDefaultButton")
+    if button is None:
+        return None
+    title = ""
+    for attr in ("AXTitle", "AXDescription", "AXValue"):
+        t = _ax_str(button, attr)
+        if t:
+            title = t[:60]
+            break
+    return {
+        "role": _ax_str(button, "AXRole"),
+        "subrole": _ax_str(button, "AXSubrole"),
+        "title": title,
+    }
+
+
+def window_frames(pid: int | None = None
+                  ) -> list[tuple[float, float, float, float]]:
+    """(x, y, w, h) frames of an app's windows in global display points.
+
+    AXWindows alone misses apps (e.g. Chromium) that only expose
+    AXFocusedWindow/AXMainWindow, so all three are read and deduped.
+    """
+    if not _trusted() or pid is None:
+        return []
+    try:
+        app_el = _as().AXUIElementCreateApplication(pid)
+    except Exception:
+        return []
+    frames = []
+    for attr in ("AXWindows", "AXFocusedWindow", "AXMainWindow"):
+        val, _ = _ax(app_el, attr)
+        els = (_as_list(val) if attr == "AXWindows"
+               else ([val] if val is not None else []))
+        for w in els:
+            x, y, ww, hh = _geometry(w)
+            if ww <= 0 or hh <= 0:
+                continue
+            frame = (round(x, 1), round(y, 1), round(ww, 1), round(hh, 1))
+            if frame not in frames:
+                frames.append(frame)
+    return frames
+
+
 def press_element(el: AXElement) -> bool:
     """AXPress the element directly. Returns False when the action is
     unsupported or the ref is stale — caller falls back to CGEvent click."""
@@ -305,46 +431,7 @@ def press_element(el: AXElement) -> bool:
     if ref is None:
         return False
     try:
-        return AXUIElementPerformAction(ref, "AXPress") == kAXErrorSuccess
+        return _as().AXUIElementPerformAction(
+            ref, "AXPress") == _as().kAXErrorSuccess
     except Exception:
         return False
-
-
-def element_summary(tree: list[AXElement]) -> str:
-    lines = []
-    for el in tree:
-        lines.append(
-            f'[{el.index}] {el.role} "{el.title}" '
-            f'@({el.x:.0f},{el.y:.0f} {el.w:.0f}x{el.h:.0f})'
-        )
-    return "\n".join(lines)
-
-
-def resolve_element(tree: list[AXElement], ref: str) -> AXElement | None:
-    if not ref:
-        return None
-    ref = ref.strip()
-    if ref.isdigit():
-        idx = int(ref)
-        for el in tree:
-            if el.index == idx:
-                return el
-        return None
-    low = ref.lower()
-    for el in tree:
-        if low in el.title.lower() or low in el.role.lower():
-            return el
-    return None
-
-
-def snapshot_hash(tree) -> str:
-    rows = sorted(
-        (el.role, el.title, round(el.x), round(el.y),
-         round(el.w), round(el.h))
-        for el in tree
-    )
-    h = hashlib.sha1()
-    for row in rows:
-        h.update(repr(row).encode("utf-8"))
-        h.update(b"\n")
-    return h.hexdigest()

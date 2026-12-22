@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
-from . import ax_tree, capture, decide, input_monitor, notes, planner, safety
+from . import (ax_tree, capture, decide, focus, host, input_monitor, mapping,
+               notes, planner, safety, terminal)
 from .decide import Question
+from .elements import AX_PROMPT_MAX_CHARS, cap_whole_lines
 from .input_monitor import InputMonitor
 from .planner import PlannerExhausted
 from .safety import Command, Risk
@@ -30,6 +33,9 @@ EARLY_DONE_THRESHOLD = 0.8
 _REPEATABLE = {"click_el", "click_xy", "double_el", "double_xy",
                "right_el", "right_xy", "drag", "type", "key", "scroll",
                "open"}
+_INPUT_COMMANDS = {"click_el", "click_xy", "double_el", "double_xy",
+                   "right_el", "right_xy", "drag", "hold", "release",
+                   "type", "key", "scroll"}
 
 
 def _log(msg: str) -> None:
@@ -60,6 +66,215 @@ def _wait_for_user(monitor: InputMonitor) -> None:
     while monitor.user_active:
         monitor.wait_if_paused(0.5)
     _log("user idle — resuming")
+
+
+def _prompt_target_pid(background: bool, target_pid: int | None) -> int | None:
+    if background:
+        return target_pid
+    return focus.frontmost_pid()
+
+
+def _input_target_pid(background: bool,
+                      target_pid: int | None) -> int | None:
+    if background:
+        return target_pid
+    return focus.frontmost_pid()
+
+
+def _input_target_is_host(background: bool, target_pid: int | None,
+                          cmd_name: str) -> bool:
+    if cmd_name not in _INPUT_COMMANDS:
+        return False
+    return host.is_host_pid(_input_target_pid(background, target_pid))
+
+
+_COORD_TARGET_VERBS = {"click_xy", "double_xy", "right_xy", "drag",
+                       "hold", "release"}
+_HIT_SETTLE_TIMEOUT_S = 1.5
+_HIT_POLL_S = 0.15
+
+
+def _coordinate_hit_point(cmd: Command) -> tuple[float, float] | None:
+    """Display-point (x, y) a coordinate verb lands on, or None."""
+    name = cmd.name
+    if name in ("click_xy", "double_xy", "right_xy"):
+        if len(cmd.args) < 2:
+            return None
+        try:
+            return float(cmd.args[0]), float(cmd.args[1])
+        except ValueError:
+            return None
+    if name == "drag":
+        if len(cmd.args) < 4:
+            return None
+        try:
+            return float(cmd.args[2]), float(cmd.args[3])
+        except ValueError:
+            return None
+    if name in ("hold", "release"):
+        return _cursor_pos()
+    return None
+
+
+def _chain_owner_pids(chain) -> set[int]:
+    return {el.pid for el in chain
+            if isinstance(getattr(el, "pid", None), int)}
+
+
+def _usable_hit_chain(chain, expected_pid: int | None):
+    """Drop hit chains that provably belong to another app.
+
+    element_chain returns whatever is physically at the point — on a
+    multi-Space desktop that can be a different app's window even when
+    the target's AX frame covers the same coordinates. A foreign-owned
+    chain must classify as unknown (approval) and must never execute.
+    Elements without a readable owner pid are kept: they cannot prove
+    the hit is foreign.
+    """
+    if not chain or expected_pid is None:
+        return chain
+    owners = _chain_owner_pids(chain)
+    if owners and expected_pid not in owners:
+        return []
+    return chain
+
+
+def _settled_hit_targets(x: float, y: float, expected_pid: int,
+                         timeout_s: float | None = None):
+    """Poll the hit test until it reflects the expected app.
+
+    Activating an app on another Space is asynchronous: lsappinfo reports
+    it frontmost before the Space transition finishes, so a single hit
+    test can see the outgoing Space's elements or nothing. Poll until the
+    chain is usable, foreign, or time expires.
+
+    Returns (chain, state): "hit" (usable chain), "empty" (repeatedly
+    nothing there), or "foreign" (another app owns the point).
+    """
+    if timeout_s is None:
+        timeout_s = _HIT_SETTLE_TIMEOUT_S
+    deadline = time.monotonic() + timeout_s
+    chain = []
+    state = "empty"
+    while True:
+        try:
+            chain = ax_tree.element_chain(x, y) or []
+        except Exception:  # noqa: BLE001
+            chain = []
+        if chain:
+            owners = _chain_owner_pids(chain)
+            if not owners or expected_pid in owners:
+                return chain, "hit"
+            state = "foreign"
+        else:
+            state = "empty"
+        if time.monotonic() >= deadline:
+            return chain, state
+        time.sleep(_HIT_POLL_S)
+
+
+def _point_in_app_window(x: float, y: float, pid: int) -> bool:
+    """True when (x, y) falls inside one of pid's AX window frames.
+
+    Last-resort check for apps (e.g. Chromium) whose web content does not
+    answer AXUIElementCopyElementAtPosition: an empty hit chain is only
+    acceptable when the point is verifiably inside the target's window.
+    """
+    try:
+        for wx, wy, ww, wh in ax_tree.window_frames(pid):
+            if wx <= x < wx + ww and wy <= y < wy + wh:
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _targets_for_command(cmd: Command, tree: list, background: bool,
+                         target_pid: int | None,
+                         expected_pid: int | None = None):
+    """Elements a command will land on, for target-aware risk screening.
+
+    Returns None when the command has no target set (caller falls back to
+    static classification). An empty list means "we looked and found nothing"
+    — classify() treats that as unknown and asks. `expected_pid` is the app
+    the input is meant for; hit chains owned by a different pid collapse
+    to the same empty/unknown result.
+    """
+    name = cmd.name
+    pid = target_pid if background else None
+    if name in ("click_el", "double_el", "right_el"):
+        if not cmd.args:
+            return None
+        el = ax_tree.resolve_element(tree, cmd.args[0])
+        return [el] if el is not None else None
+    if name in _COORD_TARGET_VERBS:
+        point = _coordinate_hit_point(cmd)
+        if point is None:
+            return [] if name in ("hold", "release") else None
+        chain = ax_tree.element_chain(point[0], point[1], pid=pid)
+        return _usable_hit_chain(chain, expected_pid)
+    if name == "key":
+        combo = safety._key_combo(cmd)
+        if (combo is None or combo.key not in ("return", "space")
+                or "command" in combo.modifiers):
+            return None
+        targets = []
+        info = ax_tree.focused_element_info(pid=pid)
+        if info is not None:
+            targets.append(info)
+        button = ax_tree.default_button_info(pid=pid)
+        if button is not None:
+            targets.append(button)
+        return targets
+    return None
+
+
+def _resume_after_prompt(monitor: InputMonitor, act: Any, cmd: Command | None,
+                         pid: int | None, *, history: list[str], step: int
+                         ) -> tuple[bool, Any]:
+    """After a terminal prompt, put the target app back in front.
+
+    Returns (ok, fresh_tree). Any failure is fail-closed: the caller must not
+    send the pending keyboard/pointer input.
+    """
+    if pid is None:
+        _hist(history, f"step{step} refused: no target pid before prompt")
+        return False, None
+    try:
+        monitor.wait_if_paused(0.2)
+        _wait_for_user(monitor)
+    except Exception:  # noqa: BLE001
+        pass
+    if monitor.user_active:
+        _hist(history, f"step{step} refused: user still active after prompt")
+        return False, None
+
+    front = focus.make_front_app()
+    if front is None:
+        _hist(history, f"step{step} refused: front-app reader unavailable")
+        return False, None
+    how = focus.bring_to_front(front, pid)
+    if how is None:
+        _hist(history, f"step{step} refused: could not refocus pid {pid}")
+        return False, None
+
+    try:
+        fresh_tree = ax_tree.get_ax_tree(pid=pid)
+    except Exception as e:  # noqa: BLE001
+        _hist(history, f"step{step} refused: AX refresh failed: {e}")
+        return False, None
+    if act is None or cmd is None:
+        return True, fresh_tree
+    try:
+        pre_ok, pre_msg = act.precondition_ok(
+            cmd, fresh_tree, expected=getattr(cmd, "expected", None))
+    except Exception as e:  # noqa: BLE001
+        pre_ok, pre_msg = False, f"precondition error: {e}"
+    if not pre_ok:
+        _hist(history, f"step{step} refused: post-prompt precondition "
+                      f"failed: {pre_msg}")
+        return False, None
+    return True, fresh_tree
 
 
 def _settle(frame, work_dir: str, timeout: float = 1.5):
@@ -109,15 +324,20 @@ def _type_landed(cmd: Command, pid: int | None = None) -> bool | None:
     for el in tree:
         if el.role in text_roles:
             saw_field = True
-            if snippet.lower() in (el.title or "").lower():
+            # AXValue holds the actual field content; title is the
+            # placeholder/label. Verify against the value when present.
+            text = getattr(el, "value", "") or getattr(el, "title", "") or ""
+            if snippet.lower() in text.lower():
                 return True
     return False if saw_field else None
 
 
 def _cursor_pos() -> tuple[float, float] | None:
     try:
-        from Quartz import CGEventGetLocation
-        p = CGEventGetLocation(None)
+        from Quartz import CGEventCreate, CGEventGetLocation
+        # CGEventGetLocation(None) always returns (0,0) — it needs a real
+        # event object; CGEventCreate(None) makes a cursor-state event.
+        p = CGEventGetLocation(CGEventCreate(None))
         return (p.x, p.y)
     except Exception:  # noqa: BLE001
         return None
@@ -138,12 +358,102 @@ def _parse_batch(raw: str) -> tuple[str, list[Command]]:
     return expected, cmds
 
 
+_ELEMENT_VERBS = {"click_el", "double_el", "right_el"}
+
+
+def _stamp_element_expectations(cmds: list[Command], tree: list) -> None:
+    """Record the planning-time element for *_el verbs on each Command.
+
+    `expected` is the AXElement the planner saw, or False when the ref did
+    not resolve — execution must then fail closed instead of clicking whatever
+    the ref happens to match later.
+    """
+    for cmd in cmds:
+        cmd.expected = None
+        if cmd.name in _ELEMENT_VERBS and cmd.args:
+            try:
+                cmd.expected = ax_tree.resolve_element(tree, cmd.args[0])
+            except Exception:  # noqa: BLE001
+                cmd.expected = None
+            if cmd.expected is None:
+                cmd.expected = False
+
+
+# Coordinate verbs whose args are screenshot pixels in the planner's space.
+# Pairs are (x_index, y_index) into cmd.args.
+_COORD_PAIRS = {
+    "click_xy": [(0, 1)],
+    "double_xy": [(0, 1)],
+    "right_xy": [(0, 1)],
+    "drag": [(0, 1), (2, 3)],
+}
+
+
+def _convert_coords_to_points(cmds: list[Command], shot_w: int,
+                              shot_h: int,
+                              bounds) -> set[int]:
+    """Rewrite coordinate args from screenshot pixels to display points.
+
+    Returns the ids of commands whose points land off the main display (or
+    that cannot be converted); the caller drops them — fail closed.
+    """
+    bad: set[int] = set()
+    for cmd in cmds:
+        pairs = _COORD_PAIRS.get(cmd.name)
+        if not pairs:
+            continue
+        if bounds is None:
+            bad.add(id(cmd))
+            continue
+        try:
+            vals = [float(a) for a in cmd.args]
+        except (TypeError, ValueError):
+            bad.add(id(cmd))
+            continue
+        new_args = list(cmd.args)
+        ok = True
+        for xi, yi in pairs:
+            if xi >= len(vals) or yi >= len(vals):
+                ok = False
+                break
+            pt = mapping.shot_to_points(vals[xi], vals[yi],
+                                         shot_w, shot_h, bounds)
+            if pt is None:
+                ok = False
+                break
+            new_args[xi] = f"{pt[0]:.1f}"
+            new_args[yi] = f"{pt[1]:.1f}"
+        if not ok:
+            bad.add(id(cmd))
+            continue
+        cmd.args = new_args
+        cmd.raw = cmd.name + (" " + " ".join(new_args) if new_args else "")
+    return bad
+
+
 def _done_question() -> Question:
     """Task-level verification (freefall step_done): asks about the GOAL,
     not just the batch's expected outcome."""
     return Question("done", "noul",
                     "Is the user's goal fully achieved on screen? "
                     "Judge from the screenshot and AX elements.")
+
+
+def _done_verdict(done_emitted: bool, done_ans) -> str | None:
+    """Classify the decider's done answer.
+
+    Returns "done" (verified), "unverified" (planner claimed done but there
+    is no real verdict — every provider down), "rejected" (verifier said
+    no), or None (no claim and no confirmation).
+    """
+    prob = getattr(done_ans, "probability", None) if done_ans is not None else None
+    if prob is not None and prob > DONE_THRESHOLD:
+        return "done"
+    if done_emitted and prob is None:
+        return "unverified"
+    if done_emitted:
+        return "rejected"
+    return None
 
 
 def _decider_questions() -> list[Question]:
@@ -157,18 +467,31 @@ def _decider_questions() -> list[Question]:
     ]
 
 
+def _decider_ax_text(tree: list) -> str:
+    """AX summary for the decider, capped on whole lines like the planner."""
+    return cap_whole_lines(ax_tree.element_summary(tree),
+                           AX_PROMPT_MAX_CHARS)
+
+
 def _ask_human(prompt: str) -> str:
     try:
         print(f"\n[brain] {prompt}", file=sys.stderr)
+        terminal.discard_typeahead()
         return input("you: ")
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt, OSError):
         print(file=sys.stderr)
         return ""
 
 
+def _approval_answer_yes(answer: str) -> bool:
+    """Only an explicit y/yes continues; anything else stops the task."""
+    return answer.strip().lower() in {"y", "yes"}
+
+
 def run_task(goal: str, *, dry_run: bool = False,
              max_steps: int = 25, work_dir: str | None = None,
-             background_app: str | None = None) -> dict:
+             background_app: str | None = None,
+             monitor: InputMonitor | None = None) -> dict:
     """Run the agent loop. Returns a status dict; never raises."""
     work_dir = work_dir or tempfile.mkdtemp(prefix="desktop-agent-")
     history: list[str] = []
@@ -187,7 +510,8 @@ def run_task(goal: str, *, dry_run: bool = False,
     background = bool(background_app)
     target_pid: int | None = None
 
-    monitor = InputMonitor()
+    if monitor is None:
+        monitor = InputMonitor()
     monitor.start()
     monitor.clear_stop()  # don't inherit a stop keypress from a prior run
     # The CGEventTap is created on the monitor thread — wait briefly for it
@@ -233,6 +557,14 @@ def run_task(goal: str, *, dry_run: bool = False,
             _hist(history, f'background target unavailable: "{background_app}"')
             return {"status": "needs_user", "steps": steps, "history": history}
 
+        # P4-5: the early-done decider call is read-only, so it runs on a
+        # daemon thread while the NEXT plan_next call is in flight (freefall
+        # overlaps verification with planning). The verdict is joined before
+        # any command from the new plan may execute; if done, the fresh plan
+        # is discarded — which is why a successful task can cost one extra
+        # planner call.
+        pending_early = None  # (thread, result_box, step_submitted)
+
         while steps < max_steps and status is None:
             # -- pause-on-input gate (not counted as a step) ---------------
             if not background:
@@ -264,9 +596,17 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if consecutive_failed > MAX_CONSECUTIVE_FAILED:
                     status = "stuck"
                 continue
+            shot_bounds = mapping.display_bounds()
             try:
                 tree = ax_tree.get_ax_tree(pid=target_pid if background else None)
-                ax_text = ax_tree.element_summary(tree)
+                if shot_bounds is not None:
+                    def _shot_box(x, y, w, h):
+                        return mapping.points_to_shot(
+                            x, y, w, h, frame.width, frame.height,
+                            shot_bounds)
+                    ax_text = ax_tree.element_summary(tree, map_box=_shot_box)
+                else:
+                    ax_text = ax_tree.element_summary(tree)
                 pre_hash = ax_tree.snapshot_hash(tree)
                 pre_focus = ax_tree.focused_element_info(
                     pid=target_pid if background else None)
@@ -285,7 +625,8 @@ def run_task(goal: str, *, dry_run: bool = False,
                 raw = planner.plan_next(goal, history, ax_text, frame.path,
                                         step, cursor=(None if background else _cursor_pos()),
                                         app_note=app_note,
-                                        background_app=background_app if background else None)
+                                        background_app=background_app if background else None,
+                                        shot_size=(frame.width, frame.height))
             except PlannerExhausted as e:
                 _hist(history, f"step{step} planner exhausted: {e}")
                 status = "stuck"
@@ -296,6 +637,25 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if consecutive_failed > MAX_CONSECUTIVE_FAILED:
                     status = "stuck"
                 continue
+
+            # -- early-done verdict from the previous step -----------------
+            # The decider ran concurrently with this plan_next call. Join it
+            # now — no command from the new plan may run before the verdict.
+            # If the goal is already done, discard the plan and stop.
+            if pending_early is not None:
+                p_thread, p_box, p_step = pending_early
+                pending_early = None
+                p_thread.join()
+                p_prob = p_box.get("probability")
+                if p_prob is not None and p_prob >= EARLY_DONE_THRESHOLD:
+                    _hist(history, f"step{step} early done verified "
+                                  f"(p={p_prob:.2f}, checked during planning)")
+                    _log(f"step {step} early done verified p={p_prob:.2f}")
+                    status = "done"
+                    break
+                if "error" in p_box:
+                    _hist(history, f"step{p_step} early-decider error: "
+                                  f"{p_box['error']}")
 
             # -- stale-plan check (freefall _replan_watch, synchronous) ----
             # The screen may have changed while the planner was thinking
@@ -323,6 +683,19 @@ def run_task(goal: str, *, dry_run: bool = False,
             if expected_outcome:
                 _hist(history, f"step{step} EXPECTED: {expected_outcome}")
                 _log(f"step {step} expected: {expected_outcome}")
+            _stamp_element_expectations(cmds, tree)
+            bad_coords = _convert_coords_to_points(
+                cmds, frame.width, frame.height, shot_bounds)
+            if bad_coords:
+                kept = []
+                for c in cmds:
+                    if id(c) in bad_coords:
+                        _hist(history, f"step{step} {c.raw} → refused: "
+                                      "coordinates off the main display")
+                        _log(f"step {step} refused off-display coords: {c.raw}")
+                    else:
+                        kept.append(c)
+                cmds = kept
 
             # -- execute batch ---------------------------------------------
             done_emitted = False
@@ -357,15 +730,36 @@ def run_task(goal: str, *, dry_run: bool = False,
                     if dry_run:
                         _hist(history, f"step{step} [dry-run] would ask user: {q}")
                     else:
+                        prompt_pid = _prompt_target_pid(background, target_pid)
                         ans = _ask_human(f"agent asks: {q}")
                         _hist(history,
                               f"step{step} ask_user → user said: {ans[:200]}")
+                        resumed, _ = _resume_after_prompt(
+                            monitor, act, None, prompt_pid,
+                            history=history, step=step)
+                        if not resumed:
+                            status = "needs_user"
                     break  # replan with the answer / fresh screen
 
                 # action command
                 if action_count >= MAX_ACTIONS_PER_BATCH:
                     _hist(history, f"step{step} batch cap ({MAX_ACTIONS_PER_BATCH})")
                     break
+
+                if not dry_run and cmd.name in _INPUT_COMMANDS:
+                    dest_pid = _input_target_pid(background, target_pid)
+                    if background:
+                        blocked = dest_pid is not None and host.is_host_pid(dest_pid)
+                    else:
+                        blocked = (host.is_host_pid(dest_pid)
+                                   or (dest_pid is None
+                                       and focus.make_front_app() is not None))
+                    if blocked:
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "input target is the host app")
+                        _log(f"step {step} refused host input: {cmd.raw}")
+                        batch_failed = True
+                        break
 
                 if background and safety.is_global_shortcut(cmd):
                     _hist(history, f"step{step} {cmd.raw} → refused: "
@@ -408,7 +802,9 @@ def run_task(goal: str, *, dry_run: bool = False,
                     except Exception:  # noqa: BLE001
                         pass
                     try:
-                        pre_ok, pre_msg = act.precondition_ok(cmd, fresh_tree)
+                        pre_ok, pre_msg = act.precondition_ok(
+                            cmd, fresh_tree,
+                            expected=getattr(cmd, "expected", None))
                     except Exception as e:  # noqa: BLE001
                         pre_ok, pre_msg = False, f"precondition error: {e}"
                     if not pre_ok:
@@ -418,9 +814,19 @@ def run_task(goal: str, *, dry_run: bool = False,
                         batch_failed = True
                         break  # abort batch → next planner call
 
+                classify_targets = None
+                if act is not None and not dry_run:
+                    try:
+                        classify_targets = _targets_for_command(
+                            cmd, fresh_tree, background, target_pid,
+                            expected_pid=_input_target_pid(
+                                background, target_pid))
+                    except Exception:  # noqa: BLE001
+                        classify_targets = []
                 risk = safety.classify(
                     cmd, fresh_tree if act is not None else tree,
-                    pid=target_pid if background else None)
+                    pid=target_pid if background else None,
+                    targets=classify_targets)
                 if risk is Risk.BLOCKED:
                     _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
                     _log(f"step {step} blocked: {cmd.raw}")
@@ -430,9 +836,87 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} {cmd.raw} → "
                                       "would need approval (dry-run)")
                         continue
+                    prompt_pid = _prompt_target_pid(background, target_pid)
+                    if prompt_pid is None:
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "no target pid before prompt")
+                        batch_failed = True
+                        break
                     if not safety.approval_prompt(cmd):
                         _hist(history, f"step{step} {cmd.raw} → approval denied")
                         continue
+                    resumed, resumed_tree = _resume_after_prompt(
+                        monitor, act, cmd, prompt_pid,
+                        history=history, step=step)
+                    if not resumed:
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "target not restored after prompt")
+                        batch_failed = True
+                        break
+                    if resumed_tree is not None:
+                        fresh_tree = resumed_tree
+                    post_targets = None
+                    verified_blind = False
+                    coord_point = _coordinate_hit_point(cmd)
+                    try:
+                        if coord_point is not None:
+                            # The approval prompt just stole focus; the
+                            # target's Space transition may still be
+                            # running. Poll the hit test until it reflects
+                            # the approved app instead of trusting one
+                            # snapshot taken mid-animation.
+                            chain, hstate = _settled_hit_targets(
+                                coord_point[0], coord_point[1], prompt_pid)
+                            if hstate == "foreign":
+                                _hist(history, f"step{step} {cmd.raw} → "
+                                              "refused: hit target belongs "
+                                              "to another app")
+                                _log(f"step {step} refused foreign target: "
+                                     f"{cmd.raw}")
+                                batch_failed = True
+                                break
+                            if hstate == "empty":
+                                if (_point_in_app_window(
+                                        coord_point[0], coord_point[1],
+                                        prompt_pid)
+                                        and focus.frontmost_pid()
+                                        == prompt_pid):
+                                    # The app owns the window but exposes
+                                    # no AX element at the point (e.g.
+                                    # Chromium web content). Approval
+                                    # already covered this click.
+                                    verified_blind = True
+                                    post_targets = []
+                                else:
+                                    _hist(history, f"step{step} {cmd.raw} → "
+                                                  "refused: target unknown "
+                                                  "after refocus")
+                                    _log(f"step {step} refused unknown "
+                                         f"target: {cmd.raw}")
+                                    batch_failed = True
+                                    break
+                            else:
+                                post_targets = chain
+                        else:
+                            post_targets = _targets_for_command(
+                                cmd, fresh_tree, background, target_pid)
+                    except Exception:  # noqa: BLE001
+                        post_targets = []
+                    risk = safety.classify(
+                        cmd, fresh_tree,
+                        pid=target_pid if background else prompt_pid,
+                        targets=post_targets)
+                    if risk is Risk.BLOCKED:
+                        _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
+                        _log(f"step {step} blocked after refocus: {cmd.raw}")
+                        continue
+                    if (risk is Risk.NEEDS_APPROVAL and post_targets == []
+                            and not verified_blind):
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "target unknown after refocus")
+                        _log(f"step {step} refused unknown target: {cmd.raw}")
+                        batch_failed = True
+                        break
 
                 # Only commands that will actually run consume batch slots —
                 # BLOCKED/denied commands are skipped above without counting.
@@ -479,6 +963,9 @@ def run_task(goal: str, *, dry_run: bool = False,
                     break  # batch incomplete → planner replans
                 if safety.is_layout_changing(cmd):
                     break  # batch ends after a layout-changing action
+
+            if status is not None:
+                break
 
             if not executed and not done_emitted and not ask_emitted:
                 batch_failed = True
@@ -541,7 +1028,7 @@ def run_task(goal: str, *, dry_run: bool = False,
                     "commands_executed": executed[-10:],
                     "ax_diff": ("unchanged" if post_hash == pre_hash else "changed"),
                     "ax_elements": len(post_tree),
-                    "ax_elements_text": ax_tree.element_summary(post_tree)[:1500],
+                    "ax_elements_text": _decider_ax_text(post_tree),
                     "history_tail": history[-5:],
                     # internal: decide.py attaches this as image evidence
                     "_screenshot_path": latest_frame.path,
@@ -559,19 +1046,21 @@ def run_task(goal: str, *, dry_run: bool = False,
                 anom_ans = answers.get("anomaly")
                 anom_prob = getattr(anom_ans, "probability", None) or 0.0
 
-                if done_prob > DONE_THRESHOLD:
+                verdict = _done_verdict(done_emitted, done_ans)
+                if verdict == "done":
                     _hist(history, f"step{step} decider confirmed done "
                                   f"(p={done_prob:.2f})")
                     status = "done"
                     break
-                if done_emitted and done_ans is None:
-                    # Planner claimed done but every decider backend failed —
-                    # freefall's "unverified": don't repeat the action blindly.
+                if verdict == "unverified":
+                    # Planner claimed done but every decider backend gave no
+                    # verdict — freefall's "unverified": don't repeat the
+                    # action blindly.
                     _hist(history, f"step{step} done claimed, no decider "
                                   "verdict — unverified")
                     status = "unverified"
                     break
-                if done_emitted:
+                if verdict == "rejected":
                     # Planner claimed done, verifier disagreed — tell it
                     # explicitly so it doesn't emit `done` again blindly
                     # (freefall feeds the same feedback into the next turn).
@@ -586,6 +1075,7 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} [dry-run] decider would "
                                       f"need user ({needs_choice})")
                     else:
+                        prompt_pid = _prompt_target_pid(background, target_pid)
                         ans = _ask_human(
                             f"decider says the agent needs you "
                             f"({needs_choice}). Context: goal={goal!r} "
@@ -593,7 +1083,17 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} needs_user={needs_choice} "
                                       f"→ user said: {ans[:200]}")
                         if needs_choice == "approval":
-                            pass  # user answered inline → keep going
+                            if not _approval_answer_yes(ans):
+                                _hist(history, f"step{step} approval "
+                                              "declined → needs_user")
+                                status = "needs_user"
+                                break
+                            resumed, _ = _resume_after_prompt(
+                                monitor, act, None, prompt_pid,
+                                history=history, step=step)
+                            if not resumed:
+                                status = "needs_user"
+                                break
                         else:
                             status = "needs_user"
                             break
@@ -603,38 +1103,42 @@ def run_task(goal: str, *, dry_run: bool = False,
                                   f"(p={anom_prob:.2f}) — replanning")
                     batch_failed = True
 
-            # -- early done verification ------------------------------------
+            # -- early done verification (concurrent, P4-5) -----------------
             # The planner often fails to say `done` even when the goal is
-            # visibly achieved. Ask the decider about the whole task while
-            # the screenshot still shows the result (freefall does the same
-            # with early_done_threshold, concurrently with the next turn).
+            # visibly achieved. Submit the read-only decider check on a
+            # daemon thread; its verdict is collected after the NEXT
+            # plan_next call returns, hiding the decider latency behind
+            # planning (freefall does the same with early_done_threshold).
             if (status is None and executed and not dry_run
-                    and not done_emitted and not ask_emitted):
+                    and not done_emitted and not ask_emitted
+                    and pending_early is None):
                 try:
                     post_tree = ax_tree.get_ax_tree(
                         pid=target_pid if background else None)
                 except Exception:  # noqa: BLE001
                     post_tree = []
-                try:
-                    eanswers = decide.decide({
-                        "goal": goal,
-                        "expected_outcome": expected_outcome or goal,
-                        "commands_executed": executed[-10:],
-                        "ax_elements_text":
-                            ax_tree.element_summary(post_tree)[:1500],
-                        "history_tail": history[-5:],
-                        "_screenshot_path": latest_frame.path,
-                    }, [_done_question()])
-                except Exception as e:  # noqa: BLE001
-                    _hist(history, f"step{step} early-decider error: {e}")
-                    eanswers = {}
-                done_p = getattr(eanswers.get("done"), "probability", None) or 0.0
-                if done_p >= EARLY_DONE_THRESHOLD:
-                    _hist(history, f"step{step} early done verified "
-                                  f"(p={done_p:.2f})")
-                    _log(f"step {step} early done verified p={done_p:.2f}")
-                    status = "done"
-                    break
+                estate = {
+                    "goal": goal,
+                    "expected_outcome": expected_outcome or goal,
+                    "commands_executed": list(executed[-10:]),
+                    "ax_elements_text": _decider_ax_text(post_tree),
+                    "history_tail": list(history[-5:]),
+                    "_screenshot_path": latest_frame.path,
+                }
+                box: dict[str, Any] = {}
+
+                def _early_done_check(state=estate, out=box):
+                    try:
+                        ea = decide.decide(state, [_done_question()])
+                        out["probability"] = getattr(
+                            ea.get("done"), "probability", None)
+                    except Exception as e:  # noqa: BLE001
+                        out["error"] = e
+
+                p_thread = threading.Thread(
+                    target=_early_done_check, daemon=True)
+                p_thread.start()
+                pending_early = (p_thread, box, step)
 
             # -- repeated-step guard bookkeeping ----------------------------
             # A repeat only counts when the screen did NOT change: the same

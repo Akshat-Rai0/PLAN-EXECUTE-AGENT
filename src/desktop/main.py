@@ -156,6 +156,16 @@ def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
     cmds = [c for c in cmds if c is not None]
     if not cmds:
         return None
+
+    instant_input = {"key", "type", "scroll"}
+    needs_target = any(c.name in instant_input for c in cmds)
+    has_target = bool(args.background) or bool(getattr(args, "app", None))
+    if needs_target and not has_target:
+        print('[main] instant input needs a target: rerun with '
+              '--app "App Name" or --background "App Name"',
+              file=sys.stderr)
+        return 1
+
     print(f"[main] instant command: {'; '.join(c.raw for c in cmds)}")
     try:
         from . import act
@@ -163,10 +173,32 @@ def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
         _log(f"act unavailable: {e}")
         return 1
     target_pid = act.get_target_pid() if args.background else None
-    if args.background:
+    if args.background or getattr(args, "app", None):
         from . import ax_tree
     else:
         ax_tree = None
+
+    input_pid = None
+    front = None
+    if not args.dry_run and needs_target:
+        from . import focus, host
+        if args.background:
+            input_pid = target_pid
+        else:
+            input_pid = ax_tree.resolve_background_pid(
+                args.app,
+                lambda name: act._open_app(name, background=False))
+            if input_pid is None:
+                print(f'[main] instant target app not found: "{args.app}"',
+                      file=sys.stderr)
+                return 1
+        if host.is_host_pid(input_pid):
+            print('[main] refused: instant input target is the host app',
+                  file=sys.stderr)
+            return 1
+        if not args.background:
+            front = focus.make_front_app()
+
     if args.dry_run:
         for c in cmds:
             if args.background and safety.is_global_shortcut(c):
@@ -205,6 +237,16 @@ def _run_instant(goal: str, args: argparse.Namespace) -> int | None:
             print(f"  denied: {c.raw}")
             ok_all = False
             continue
+        # Focus AFTER any approval prompt: the user answers in the
+        # terminal, which makes the terminal frontmost — the approved
+        # keystroke must not land there (P1-2 for the instant path).
+        if needs_target and not args.background:
+            how = focus.bring_to_front(front, input_pid) if front else None
+            if how is None or focus.frontmost_pid(front) != input_pid:
+                print(f"  refused: {c.raw} — could not refocus "
+                      f'"{args.app}" before input')
+                ok_all = False
+                continue
         ok, obs = act.execute(c, [])
         print(f"  {'ok' if ok else 'FAIL'}: {c.raw} — {obs}")
         ok_all = ok_all and ok
@@ -226,6 +268,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--background", metavar="APP",
                    help="control only APP without activating it; system "
                         "shortcuts (cmd+space, cmd+tab) are refused")
+    p.add_argument("--app", metavar="APP", default=None,
+                   help="instant commands only: focus APP before typing/keys")
     p.add_argument("--work-dir", default=None,
                    help="directory for captured frames (default: tempdir)")
     p.add_argument("--replay", default=None, metavar="DIR",

@@ -241,11 +241,13 @@ def _openrouter_decide(model: str, state: dict, questions: list[Question]) -> di
 
 def _local_decide(questions: list[Question]) -> dict[str, Answer]:
     # Pure-python floor: never raises, always answers every question.
+    # noul gets probability=None — an explicit "no verdict", not a fake 0.5,
+    # so the caller can distinguish "decider said no" from "decider absent".
     out: dict[str, Answer] = {}
     for q in questions:
         ans = Answer(name=q.name, kind=q.kind, backend="local")
         if q.kind == "noul":
-            ans.probability = 0.5
+            ans.probability = None
         elif q.kind == "choice":
             opts = q.options or []
             ans.choice = "none" if "none" in opts else (opts[0] if opts else "none")
@@ -280,7 +282,10 @@ def _fake_answers(questions: list[Question]) -> dict[str, Answer]:
         ans = Answer(name=q.name, kind=q.kind, backend="fake")
         v = table.get(q.name)
         if q.kind == "noul":
-            ans.probability = float(v) if isinstance(v, (int, float)) else 0.0
+            if q.name in table and v is None:
+                ans.probability = None  # explicit "no verdict"
+            else:
+                ans.probability = float(v) if isinstance(v, (int, float)) else 0.0
         elif q.kind == "choice":
             opts = q.options or []
             ans.choice = str(v) if v in opts else (opts[0] if opts else "")
@@ -328,7 +333,7 @@ def decide(state: dict, questions: list[Question]) -> dict[str, Answer]:
         for q in questions:
             ans = Answer(name=q.name, kind=q.kind, backend="fallback")
             if q.kind == "noul":
-                ans.probability = 0.5
+                ans.probability = None
             elif q.kind == "choice":
                 opts = q.options or []
                 ans.choice = "none" if "none" in opts else (opts[0] if opts else "none")

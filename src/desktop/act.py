@@ -10,11 +10,14 @@ cleanly on headless machines without GUI frameworks.
 
 from __future__ import annotations
 
-import re
 import time
 from typing import Any, Callable
 
-from .safety import Command
+from . import focus
+from .elements import (element_candidates, resolve_element,
+                       same_element_identity)
+from .keymap import KEYCODES, combo_is_valid, parse_key_combo
+from .safety import Command, valid_app_name
 
 # -- synthetic-event hook ----------------------------------------------------
 # brain.py wires this to input_monitor.note_synthetic so the pause-on-input
@@ -95,12 +98,7 @@ def _post(event: Any) -> None:
 def _dest_pid() -> int | None:
     if _TARGET_PID is not None:
         return _TARGET_PID
-    try:
-        from Cocoa import NSWorkspace
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        return app.processIdentifier() if app else None
-    except Exception:
-        return None
+    return focus.frontmost_pid()
 
 
 def _target_window_id(pid: int, x: float, y: float) -> int | None:
@@ -255,10 +253,16 @@ def _drag(x1: float, y1: float, x2: float, y2: float) -> None:
             _release_mouse()
 
 
+def _cursor_point(q):
+    """Current cursor position. CGEventGetLocation(None) returns (0,0);
+    it needs a real event — CGEventCreate(None) makes a cursor-state one."""
+    return q.CGEventGetLocation(q.CGEventCreate(None))
+
+
 def _hold_mouse() -> None:
     global _HELD_MOUSE, _HELD_BUTTON, _HELD_POINT
     q = _q()
-    point = q.CGEventGetLocation(None)
+    point = _cursor_point(q)
     _post_mouse(q.CGEventCreateMouseEvent(
         _source(), q.kCGEventLeftMouseDown,
         point, q.kCGMouseButtonLeft))
@@ -277,7 +281,7 @@ def _release_mouse() -> None:
         up_type = q.kCGEventOtherMouseUp
     else:
         up_type = q.kCGEventLeftMouseUp
-    point = _HELD_POINT or q.CGEventGetLocation(None)
+    point = _HELD_POINT or _cursor_point(q)
     _post_mouse(q.CGEventCreateMouseEvent(
         _source(), up_type, q.CGPointMake(*point), button))
     _HELD_MOUSE = False
@@ -295,33 +299,6 @@ def release_all() -> bool:
 
 # -- key helpers -------------------------------------------------------------
 
-# macOS virtual keycodes for named keys and printable ASCII.
-_KEYCODES = {
-    "return": 36, "enter": 36, "escape": 53, "esc": 53, "tab": 48,
-    "space": 49, "spacebar": 49, "delete": 51, "backspace": 51, "del": 51,
-    "left": 123, "right": 124, "down": 125, "up": 126,
-    "pageup": 116, "page_up": 116, "pagedown": 121, "page_down": 121,
-    "home": 115, "end": 119,
-    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
-    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
-    "minus": 27, "equal": 24, "bracketleft": 33, "bracketright": 30,
-    "backslash": 42, "semicolon": 41, "quote": 39, "comma": 43,
-    "period": 47, "slash": 44, "grave": 50,
-}
-_KEYCODES.update({
-    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7,
-    "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16,
-    "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23,
-    "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30,
-    "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
-    "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
-    "m": 46, ".": 47, "`": 50,
-})
-
-_MODS = {"cmd": "command", "command": "command", "shift": "shift",
-         "opt": "option", "option": "option", "alt": "option",
-         "ctrl": "control", "control": "control"}
-
 _FLAG_NAMES = {"command": "kCGEventFlagMaskCommand",
                "shift": "kCGEventFlagMaskShift",
                "option": "kCGEventFlagMaskOption",
@@ -330,7 +307,7 @@ _FLAG_NAMES = {"command": "kCGEventFlagMaskCommand",
 
 def _press_key(name: str, flags: int) -> bool:
     q = _q()
-    keycode = _KEYCODES.get(name.lower())
+    keycode = KEYCODES.get(name.lower())
     if keycode is None:
         return False
     src = _source()
@@ -353,19 +330,14 @@ def _press_key(name: str, flags: int) -> bool:
 
 def _do_key(combo: str) -> tuple[bool, str]:
     q = _q()
-    tokens = [t for t in re.split(r"[+\-\s]+", combo.lower()) if t]
+    parsed = parse_key_combo(combo)
+    if not combo_is_valid(parsed):
+        return False, f"invalid key combo: {combo}"
     flags = 0
-    keys = []
-    for tok in tokens:
-        if tok in _MODS:
-            flags |= getattr(q, _FLAG_NAMES[_MODS[tok]])
-        else:
-            keys.append(tok)
-    if not keys:
-        return False, f"no key in combo: {combo!r}"
-    for name in keys:
-        if not _press_key(name, flags):
-            return False, f"unknown key: {name!r}"
+    for mod in sorted(parsed.modifiers):
+        flags |= getattr(q, _FLAG_NAMES[mod])
+    if not _press_key(parsed.key, flags):
+        return False, f"unknown key: {parsed.key!r}"
     return True, f"key {combo}"
 
 
@@ -404,12 +376,19 @@ def _coords_sane(x: float, y: float) -> bool:
 
 
 def _open_app(name: str, *, background: bool | None = None) -> tuple[bool, str]:
-    """Launch or focus an app by name via NSWorkspace; activate it.
+    """Launch or focus an app by name via `open -a`; activate it.
+
+    Apps only: names that look like paths, URLs, or flags are refused before
+    any subprocess runs, there is no bare `open NAME` fallback, and activation
+    relies on `open -a` itself (no AppleScript built from the name).
 
     Re-opening the already-frontmost app is a semantic no-op: fail fast so
     the planner replans instead of spamming `open` (observed live: 7
     consecutive `open "TextEdit"` steps)."""
     import subprocess
+    name = str(name).strip().strip("\"'`").strip()
+    if not valid_app_name(name):
+        return False, f"open refused: not an app name: {name!r}"
     background = _TARGET_PID is not None if background is None else background
     try:
         from . import ax_tree
@@ -426,38 +405,41 @@ def _open_app(name: str, *, background: bool | None = None) -> tuple[bool, str]:
     cmd = ["open", "-g", "-a", name] if background else ["open", "-a", name]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     if proc.returncode != 0:
-        # 'open -a' wants the app name without .app; retry bare + bundle path
-        fallback = ["open", "-g", name] if background else ["open", name]
-        proc = subprocess.run(fallback, capture_output=True, text=True, timeout=10)
-        if proc.returncode != 0:
-            return False, f"open failed: {(proc.stderr or proc.stdout).strip()[:120]}"
-    if not background:
-        try:
-            import subprocess as sp
-            sp.run(["osascript", "-e",
-                    f'tell application "{name}" to activate'],
-                   capture_output=True, timeout=5)
-        except Exception:
-            pass
+        return False, f"open failed: {(proc.stderr or proc.stdout).strip()[:120]}"
     return True, f'open "{name}"' + (" in background" if background else "")
 
 
-def precondition_ok(cmd: Command, tree: list) -> tuple[bool, str]:
+def precondition_ok(cmd: Command, tree: list,
+                    expected: object = None) -> tuple[bool, str]:
     """Re-verify a command is still safe to run against the CURRENT AX tree.
 
-    click_el: element ref must resolve and have sane geometry (w>0, h>0).
-    click_xy/type/key/scroll/wait: nothing to verify -> (True, "").
-    control commands (expected/done/done_batch/ask_user): (True, "control").
+    click_el/double_el/right_el: the ref must resolve to the SAME element the
+    planner saw (`expected`): same role, title, and bounds within tolerance.
+    `expected is False` means the ref did not resolve at planning time, so any
+    resolution now is a different target and must fail. click_xy/type/key/
+    scroll/wait: nothing to verify -> (True, ""). control commands
+    (expected/done/done_batch/ask_user): (True, "control").
     """
     if cmd.name in ("expected", "done", "done_batch", "ask_user"):
         return True, "control"
     if cmd.name in ("click_el", "double_el", "right_el"):
         if not cmd.args:
             return False, f"{cmd.name} missing element ref"
-        from .ax_tree import resolve_element  # lazy: Cocoa deps
         el = resolve_element(tree, cmd.args[0])
         if el is None:
+            cands = element_candidates(tree, cmd.args[0])
+            if cands:
+                names = "; ".join(
+                    f'{getattr(c, "index", "?")}:{getattr(c, "role", "?")} '
+                    f'"{getattr(c, "title", "")}"' for c in cands[:5])
+                return False, f"ambiguous element {cmd.args[0]!r}: {names}"
             return False, f"element not found: {cmd.args[0]!r}"
+        if expected is False:
+            return False, (f"element {cmd.args[0]!r} did not resolve at "
+                           "planning time")
+        if expected is not None and not same_element_identity(expected, el):
+            return False, (f"element {cmd.args[0]!r} changed since planning: "
+                           f'now {el.role} "{el.title}"')
         if getattr(el, "w", 0) <= 0 or getattr(el, "h", 0) <= 0:
             return False, f"element has no geometry: {cmd.args[0]!r}"
         return True, (f'{el.role} "{el.title}" '
@@ -479,7 +461,7 @@ def execute(cmd: Command, tree: list) -> tuple[bool, str]:
             return True, f"control: {name}"
 
         if name == "click_el":
-            from .ax_tree import press_element, resolve_element  # lazy: Cocoa deps
+            from .ax_tree import press_element  # lazy: Cocoa deps
             el = resolve_element(tree, cmd.args[0]) if cmd.args else None
             if el is None:
                 return False, f"element not found: {cmd.args[0] if cmd.args else ''!r}"
@@ -505,7 +487,6 @@ def execute(cmd: Command, tree: list) -> tuple[bool, str]:
             return True, f"clicked @({x:.0f},{y:.0f})"
 
         if name in ("double_el", "right_el", "double_xy", "right_xy"):
-            from .ax_tree import resolve_element  # lazy: Cocoa deps
             q = _q()
             right = name.startswith("right")
             dbl = name.startswith("double")
@@ -566,9 +547,16 @@ def execute(cmd: Command, tree: list) -> tuple[bool, str]:
             if len(cmd.args) < 2:
                 return False, "scroll needs dx dy"
             dx, dy = float(cmd.args[0]), float(cmd.args[1])
+            # Command language: positive dy = down, positive dx = right.
+            # CGEvent line units are inverted: negative wheel1 = down,
+            # negative wheel2 = right — so negate both when posting.
+            wheel_y = -int(round(dy))
+            wheel_x = -int(round(dx))
+            if wheel_y == 0 and wheel_x == 0:
+                return True, "scroll 0 (no-op)"
             q = _q()
             ev = q.CGEventCreateScrollWheelEvent(
-                _source(), q.kCGScrollEventUnitLine, 2, dy, dx)
+                _source(), q.kCGScrollEventUnitLine, 2, wheel_y, wheel_x)
             _post_mouse(ev)
             return True, f"scrolled dx={dx:.0f} dy={dy:.0f}"
 
