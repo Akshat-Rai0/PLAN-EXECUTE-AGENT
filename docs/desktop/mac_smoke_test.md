@@ -174,7 +174,16 @@ Expected:
 - `cmd+space`, `cmd+tab`, and `open` for another app are refused.
 - Mouse input is limited to visible TextEdit windows.
 
-## 10. Regression checks
+## 10. Multi-Space and Chromium notes
+
+Observed live on a multi-display, multi-Space Mac:
+
+- Activating an app that lives on another Space switches desktops asynchronously. The agent now polls the AX hit test after refocus until it reflects the approved app, so a `click_xy` approved while a Space transition is still animating no longer fails with "target unknown after refocus" in a loop.
+- If the hit test keeps landing on another app's window, the command is refused rather than executed — the click would have hit the wrong app.
+- Chromium apps (Brave, Chrome) expose browser chrome to AX but not web page content. A `click_xy` over page content can therefore produce an empty hit chain; after approval it is allowed only when the point is inside the target app's window and the app is verified frontmost. Element verbs (`click_el`) still cannot address web content — prefer `click_xy` or the address bar for browser tasks.
+- Answering an approval prompt requires the terminal to be frontmost, which means leaving the target app's Space. Expect one Space switch per approval; that is the designed trade-off, not a bug.
+
+## 11. Regression checks
 
 ```bash
 .venv/bin/python -m pytest tests/test_desktop.py -q
