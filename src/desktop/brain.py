@@ -11,8 +11,8 @@ import tempfile
 import time
 from typing import Any
 
-from . import (ax_tree, capture, decide, focus, host, input_monitor, notes,
-               planner, safety, terminal)
+from . import (ax_tree, capture, decide, focus, host, input_monitor, mapping,
+               notes, planner, safety, terminal)
 from .decide import Question
 from .input_monitor import InputMonitor
 from .planner import PlannerExhausted
@@ -283,6 +283,58 @@ def _stamp_element_expectations(cmds: list[Command], tree: list) -> None:
                 cmd.expected = False
 
 
+# Coordinate verbs whose args are screenshot pixels in the planner's space.
+# Pairs are (x_index, y_index) into cmd.args.
+_COORD_PAIRS = {
+    "click_xy": [(0, 1)],
+    "double_xy": [(0, 1)],
+    "right_xy": [(0, 1)],
+    "drag": [(0, 1), (2, 3)],
+}
+
+
+def _convert_coords_to_points(cmds: list[Command], shot_w: int,
+                              shot_h: int,
+                              bounds) -> set[int]:
+    """Rewrite coordinate args from screenshot pixels to display points.
+
+    Returns the ids of commands whose points land off the main display (or
+    that cannot be converted); the caller drops them — fail closed.
+    """
+    bad: set[int] = set()
+    for cmd in cmds:
+        pairs = _COORD_PAIRS.get(cmd.name)
+        if not pairs:
+            continue
+        if bounds is None:
+            bad.add(id(cmd))
+            continue
+        try:
+            vals = [float(a) for a in cmd.args]
+        except (TypeError, ValueError):
+            bad.add(id(cmd))
+            continue
+        new_args = list(cmd.args)
+        ok = True
+        for xi, yi in pairs:
+            if xi >= len(vals) or yi >= len(vals):
+                ok = False
+                break
+            pt = mapping.shot_to_points(vals[xi], vals[yi],
+                                         shot_w, shot_h, bounds)
+            if pt is None:
+                ok = False
+                break
+            new_args[xi] = f"{pt[0]:.1f}"
+            new_args[yi] = f"{pt[1]:.1f}"
+        if not ok:
+            bad.add(id(cmd))
+            continue
+        cmd.args = new_args
+        cmd.raw = cmd.name + (" " + " ".join(new_args) if new_args else "")
+    return bad
+
+
 def _done_question() -> Question:
     """Task-level verification (freefall step_done): asks about the GOAL,
     not just the batch's expected outcome."""
@@ -415,9 +467,17 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if consecutive_failed > MAX_CONSECUTIVE_FAILED:
                     status = "stuck"
                 continue
+            shot_bounds = mapping.display_bounds()
             try:
                 tree = ax_tree.get_ax_tree(pid=target_pid if background else None)
-                ax_text = ax_tree.element_summary(tree)
+                if shot_bounds is not None:
+                    def _shot_box(x, y, w, h):
+                        return mapping.points_to_shot(
+                            x, y, w, h, frame.width, frame.height,
+                            shot_bounds)
+                    ax_text = ax_tree.element_summary(tree, map_box=_shot_box)
+                else:
+                    ax_text = ax_tree.element_summary(tree)
                 pre_hash = ax_tree.snapshot_hash(tree)
                 pre_focus = ax_tree.focused_element_info(
                     pid=target_pid if background else None)
@@ -436,7 +496,8 @@ def run_task(goal: str, *, dry_run: bool = False,
                 raw = planner.plan_next(goal, history, ax_text, frame.path,
                                         step, cursor=(None if background else _cursor_pos()),
                                         app_note=app_note,
-                                        background_app=background_app if background else None)
+                                        background_app=background_app if background else None,
+                                        shot_size=(frame.width, frame.height))
             except PlannerExhausted as e:
                 _hist(history, f"step{step} planner exhausted: {e}")
                 status = "stuck"
@@ -475,6 +536,18 @@ def run_task(goal: str, *, dry_run: bool = False,
                 _hist(history, f"step{step} EXPECTED: {expected_outcome}")
                 _log(f"step {step} expected: {expected_outcome}")
             _stamp_element_expectations(cmds, tree)
+            bad_coords = _convert_coords_to_points(
+                cmds, frame.width, frame.height, shot_bounds)
+            if bad_coords:
+                kept = []
+                for c in cmds:
+                    if id(c) in bad_coords:
+                        _hist(history, f"step{step} {c.raw} → refused: "
+                                      "coordinates off the main display")
+                        _log(f"step {step} refused off-display coords: {c.raw}")
+                    else:
+                        kept.append(c)
+                cmds = kept
 
             # -- execute batch ---------------------------------------------
             done_emitted = False

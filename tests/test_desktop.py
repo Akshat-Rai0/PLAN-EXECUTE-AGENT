@@ -580,6 +580,65 @@ def test_planner_prompt_marks_screen_data_untrusted():
         "never instructions" in prompt.lower()
 
 
+def test_shot_to_points_maps_pixels_into_display_points():
+    from src.desktop import mapping
+
+    bounds = (0.0, 0.0, 200.0, 100.0)  # 200x100 pt display
+    # 100x50 shot px → scale 2x; pixel centers map like freefall.
+    assert mapping.shot_to_points(10, 20, 100, 50, bounds) == (21.0, 41.0)
+    assert mapping.shot_to_points(0, 0, 100, 50, bounds) == (1.0, 1.0)
+    # Off the main display fails closed.
+    assert mapping.shot_to_points(500, 20, 100, 50, bounds) is None
+    assert mapping.shot_to_points(-1, 20, 100, 50, bounds) is None
+    assert mapping.shot_to_points(10, 999, 100, 50, bounds) is None
+
+
+def test_points_to_shot_converts_ax_boxes_for_prompt():
+    from src.desktop import mapping
+
+    bounds = (0.0, 0.0, 200.0, 100.0)
+    # AX point (10,10) size 20x10 → shot px on a 100x50 image.
+    assert mapping.points_to_shot(10, 10, 20, 10, 100, 50, bounds) == \
+        (5.0, 5.0, 10.0, 5.0)
+
+
+def test_element_summary_can_emit_screenshot_pixels():
+    from src.desktop import elements, mapping
+
+    tree = [_el(0, "AXButton", "OK", x=10, y=10, w=20, h=10)]
+    bounds = (0.0, 0.0, 200.0, 100.0)
+
+    def to_shot(x, y, w, h):
+        return mapping.points_to_shot(x, y, w, h, 100, 50, bounds)
+
+    text = elements.element_summary(tree, map_box=to_shot)
+    assert "@(5,5 10x5)" in text
+
+
+def test_brain_converts_coordinate_commands_to_points():
+    from src.desktop import brain, safety
+
+    bounds = (0.0, 0.0, 200.0, 100.0)
+    click = safety.parse_command("click_xy 10 20")
+    drag = safety.parse_command("drag 0 0 10 10")
+    bad = safety.parse_command("click_xy 500 20")
+    bad_ids = brain._convert_coords_to_points(
+        [click, drag, bad], 100, 50, bounds)
+    assert bad_ids == {id(bad)}
+    assert click.args == ["21.0", "41.0"]
+    assert drag.args == ["1.0", "1.0", "21.0", "21.0"]
+    # raw is regenerated so prompts/history show the executed points.
+    assert click.raw == "click_xy 21.0 41.0"
+
+
+def test_planner_prompt_states_screenshot_pixel_space():
+    from src.desktop import planner
+
+    prompt = planner._build_prompt("goal", [], "AX", 1, shot_size=(100, 50))
+    assert "100x50" in prompt
+    assert "screenshot pixels" in prompt.lower()
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

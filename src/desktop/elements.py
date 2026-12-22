@@ -109,13 +109,16 @@ def resolve_element(tree: list, ref: str):
     return None
 
 
-def element_summary(tree: list) -> str:
+def element_summary(tree: list, map_box=None) -> str:
     lines = []
     for el in tree:
+        x, y = _get(el, "x", 0.0), _get(el, "y", 0.0)
+        w, h = _get(el, "w", 0.0), _get(el, "h", 0.0)
+        if map_box is not None:
+            x, y, w, h = map_box(x, y, w, h)
         lines.append(
             f'[{_get(el, "index")}] {_get(el, "role")} "{_get(el, "title")}" '
-            f'@({_get(el, "x", 0.0):.0f},{_get(el, "y", 0.0):.0f} '
-            f'{_get(el, "w", 0.0):.0f}x{_get(el, "h", 0.0):.0f})'
+            f'@({x:.0f},{y:.0f} {w:.0f}x{h:.0f})'
         )
     return "\n".join(lines)
 
