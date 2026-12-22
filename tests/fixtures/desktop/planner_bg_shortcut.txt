@@ -1,0 +1,3 @@
+EXPECTED: try a system-wide shortcut in background mode
+key cmd+space
+done

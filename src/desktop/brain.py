@@ -48,6 +48,17 @@ def _hist(history: list[str], entry: str) -> None:
         del history[:-MAX_HISTORY]
 
 
+def _metrics_snapshot(m: dict) -> dict:
+    """Compact run metrics for eval/benchmark reporting."""
+    return {
+        "elapsed_ms": round((time.monotonic() - m["t0"]) * 1000, 1),
+        "planner_calls": m["planner_calls"],
+        "decider_calls": m["decider_calls"],
+        "planner_ms": list(m["planner_ms"]),
+        "decider_ms": list(m["decider_ms"]),
+    }
+
+
 def _load_act() -> Any:
     """Lazy import of act.py — it may not exist yet or may fail to import."""
     try:
@@ -509,6 +520,8 @@ def run_task(goal: str, *, dry_run: bool = False,
     MAX_REPLANS = 3
     background = bool(background_app)
     target_pid: int | None = None
+    metrics = {"t0": time.monotonic(), "planner_calls": 0,
+               "planner_ms": [], "decider_calls": 0, "decider_ms": []}
 
     if monitor is None:
         monitor = InputMonitor()
@@ -552,10 +565,12 @@ def run_task(goal: str, *, dry_run: bool = False,
     try:
         if act is None and not dry_run:
             _hist(history, "act.py unavailable — cannot execute commands")
-            return {"status": "aborted", "steps": steps, "history": history}
+            return {"status": "aborted", "steps": steps, "history": history,
+                    "metrics": _metrics_snapshot(metrics)}
         if background and not capture.is_replay() and target_pid is None:
             _hist(history, f'background target unavailable: "{background_app}"')
-            return {"status": "needs_user", "steps": steps, "history": history}
+            return {"status": "needs_user", "steps": steps, "history": history,
+                    "metrics": _metrics_snapshot(metrics)}
 
         # P4-5: the early-done decider call is read-only, so it runs on a
         # daemon thread while the NEXT plan_next call is in flight (freefall
@@ -621,6 +636,7 @@ def run_task(goal: str, *, dry_run: bool = False,
                 app_note = notes.note_for_app(app_name)
             except Exception:  # noqa: BLE001
                 app_note = None
+            plan_t0 = time.monotonic()
             try:
                 raw = planner.plan_next(goal, history, ax_text, frame.path,
                                         step, cursor=(None if background else _cursor_pos()),
@@ -637,6 +653,10 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if consecutive_failed > MAX_CONSECUTIVE_FAILED:
                     status = "stuck"
                 continue
+            finally:
+                metrics["planner_calls"] += 1
+                metrics["planner_ms"].append(
+                    round((time.monotonic() - plan_t0) * 1000, 1))
 
             # -- early-done verdict from the previous step -----------------
             # The decider ran concurrently with this plan_next call. Join it
@@ -1033,11 +1053,16 @@ def run_task(goal: str, *, dry_run: bool = False,
                     # internal: decide.py attaches this as image evidence
                     "_screenshot_path": latest_frame.path,
                 }
+                dec_t0 = time.monotonic()
                 try:
                     answers = decide.decide(state, _decider_questions())
                 except Exception as e:  # noqa: BLE001
                     answers = {}
                     _hist(history, f"step{step} decider error: {e}")
+                finally:
+                    metrics["decider_calls"] += 1
+                    metrics["decider_ms"].append(
+                        round((time.monotonic() - dec_t0) * 1000, 1))
 
                 done_ans = answers.get("done")
                 done_prob = getattr(done_ans, "probability", None) or 0.0
@@ -1128,12 +1153,17 @@ def run_task(goal: str, *, dry_run: bool = False,
                 box: dict[str, Any] = {}
 
                 def _early_done_check(state=estate, out=box):
+                    t0 = time.monotonic()
                     try:
                         ea = decide.decide(state, [_done_question()])
                         out["probability"] = getattr(
                             ea.get("done"), "probability", None)
                     except Exception as e:  # noqa: BLE001
                         out["error"] = e
+                    finally:
+                        metrics["decider_calls"] += 1
+                        metrics["decider_ms"].append(
+                            round((time.monotonic() - t0) * 1000, 1))
 
                 p_thread = threading.Thread(
                     target=_early_done_check, daemon=True)
@@ -1177,10 +1207,12 @@ def run_task(goal: str, *, dry_run: bool = False,
             status = "stuck"
             _hist(history, f"max_steps ({max_steps}) reached")
 
-        return {"status": status, "steps": steps, "history": history}
+        return {"status": status, "steps": steps, "history": history,
+                "metrics": _metrics_snapshot(metrics)}
     except Exception as e:  # noqa: BLE001 — never crash the caller
         _hist(history, f"fatal: {type(e).__name__}: {e}")
-        return {"status": "aborted", "steps": steps, "history": history}
+        return {"status": "aborted", "steps": steps, "history": history,
+                "metrics": _metrics_snapshot(metrics)}
     finally:
         if act is not None:
             try:
