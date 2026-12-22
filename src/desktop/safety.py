@@ -7,6 +7,8 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 
+from .keymap import combo_is_valid, parse_key_combo
+
 
 @dataclass
 class Command:
@@ -27,11 +29,6 @@ ACTION_COMMANDS = ("click_el", "click_xy", "double_el", "double_xy",
                    "type", "key", "scroll", "wait", "open")
 
 
-def _canonical_key(combo: str) -> str:
-    parts = {p for p in re.split(r"[+\-\s]+", combo.lower()) if p}
-    return "+".join(sorted(parts))
-
-
 # Keywords that turn a click target into an approval-worthy action.
 _RISKY_KEYWORDS = (
     "send", "delete", "remove", "pay", "purchase", "buy", "checkout", "confirm",
@@ -41,49 +38,53 @@ _RISKY_KEYWORDS = (
     "format", "empty trash", "erase",
 )
 
-# Key combos that quit/close/kill apps or trigger destructive dialogs.
-_RISKY_KEYS = {
-    "cmd+q", "cmd+shift+q", "cmd+shift+delete", "cmd+delete", "cmd+backspace",
-    "cmd+w", "cmd+shift+w", "cmd+ctrl+q", "cmd+opt+esc", "alt+cmd+esc",
-    "ctrl+alt+delete",
-}
-_RISKY_KEY_CANON = {_canonical_key(k) for k in _RISKY_KEYS}
+
+def _key_combo(cmd: Command):
+    if cmd is None or cmd.name != "key" or not cmd.args:
+        return None
+    return parse_key_combo("+".join(cmd.args))
+
+
+def _signature_has(signature: frozenset, family: frozenset) -> bool:
+    return family <= signature
+
+
+# Key families that quit/close/kill apps or trigger destructive dialogs. The
+# match is by subset so extra modifiers (cmd+shift+q, ctrl+cmd+q) stay risky.
+_RISKY_KEY_FAMILIES = (
+    frozenset({"command", "q"}),
+    frozenset({"command", "w"}),
+    frozenset({"command", "delete"}),
+    frozenset({"command", "option", "escape"}),
+    frozenset({"control", "option", "delete"}),
+)
 
 # macOS shortcuts intercepted by the system rather than the focused app.
-GLOBAL_COMBOS = {
-    _canonical_key("cmd+space"),
-    _canonical_key("cmd+option+space"),
-    _canonical_key("cmd+tab"),
-    _canonical_key("cmd+shift+tab"),
-}
+_GLOBAL_KEY_FAMILIES = (
+    frozenset({"command", "space"}),
+    frozenset({"command", "tab"}),
+    frozenset({"command", "shift", "tab"}),
+)
+GLOBAL_COMBOS = _GLOBAL_KEY_FAMILIES
 
 
 def is_global_shortcut(cmd: Command | str) -> bool:
     """Return whether a key command is a macOS system-wide shortcut."""
     if isinstance(cmd, str):
         parsed = parse_command(cmd)
-        combo = "+".join(parsed.args) if parsed and parsed.name == "key" else cmd
-    elif cmd.name == "key" and cmd.args:
-        combo = "+".join(cmd.args)
+        combo = _key_combo(parsed)
     else:
+        combo = _key_combo(cmd)
+    if combo is None or not combo_is_valid(combo):
         return False
-    aliases = {"command": "cmd", "opt": "option", "alt": "option"}
-    parts = [aliases.get(part.lower(), part.lower())
-             for part in re.split(r"[+\-\s]+", combo)
-             if part]
-    return _canonical_key("+".join(parts)) in GLOBAL_COMBOS
+    for family in _GLOBAL_KEY_FAMILIES:
+        if _signature_has(combo.signature, family):
+            return True
+    return False
 
 # Keys that navigate / submit / dismiss → can change layout.
-_NAV_KEYS = {
-    "return", "enter", "tab", "shift+tab", "esc", "escape", "space",
-    "pageup", "pagedown", "page_up", "page_down", "home", "end",
-    "left", "right", "up", "down",
-    "cmd+left", "cmd+right", "alt+left", "alt+right", "cmd+up", "cmd+down",
-    "ctrl+left", "ctrl+right",
-}
-_NAV_KEY_CANON = {_canonical_key(k) for k in _NAV_KEYS}
 _NAV_PARTS = {
-    "return", "enter", "tab", "esc", "escape", "space", "pageup", "pagedown",
+    "return", "tab", "escape", "space", "pageup", "pagedown",
     "home", "end", "left", "right", "up", "down",
 }
 
@@ -273,12 +274,14 @@ def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
     if name == "key":
         if not cmd.args:
             return Risk.BLOCKED
-        canon = _canonical_key("+".join(cmd.args))
-        if canon in _RISKY_KEY_CANON:
-            return Risk.NEEDS_APPROVAL
-        parts = set(canon.split("+"))
+        combo = _key_combo(cmd)
+        if combo is None or not combo_is_valid(combo):
+            return Risk.BLOCKED
+        for family in _RISKY_KEY_FAMILIES:
+            if _signature_has(combo.signature, family):
+                return Risk.NEEDS_APPROVAL
         # delete-only keystrokes destroy text with no undo path → BLOCKED.
-        if parts and parts <= {"delete", "backspace", "del"}:
+        if not combo.modifiers and combo.key == "delete":
             return Risk.BLOCKED
         return Risk.LOW
 
@@ -337,12 +340,9 @@ def is_layout_changing(cmd: Command) -> bool:
                     "right_el", "right_xy", "drag", "open"}:
         return True
     if cmd.name == "key":
-        if not cmd.args:
+        combo = _key_combo(cmd)
+        if combo is None or not combo_is_valid(combo):
             return False
-        canon = _canonical_key("+".join(cmd.args))
-        if canon in _NAV_KEY_CANON:
-            return True
-        parts = set(canon.split("+"))
-        if parts & _NAV_PARTS:
+        if combo.key in _NAV_PARTS:
             return True
     return False

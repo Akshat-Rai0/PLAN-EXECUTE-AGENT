@@ -10,10 +10,10 @@ cleanly on headless machines without GUI frameworks.
 
 from __future__ import annotations
 
-import re
 import time
 from typing import Any, Callable
 
+from .keymap import KEYCODES, combo_is_valid, parse_key_combo
 from .safety import Command
 
 # -- synthetic-event hook ----------------------------------------------------
@@ -295,33 +295,6 @@ def release_all() -> bool:
 
 # -- key helpers -------------------------------------------------------------
 
-# macOS virtual keycodes for named keys and printable ASCII.
-_KEYCODES = {
-    "return": 36, "enter": 36, "escape": 53, "esc": 53, "tab": 48,
-    "space": 49, "spacebar": 49, "delete": 51, "backspace": 51, "del": 51,
-    "left": 123, "right": 124, "down": 125, "up": 126,
-    "pageup": 116, "page_up": 116, "pagedown": 121, "page_down": 121,
-    "home": 115, "end": 119,
-    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
-    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
-    "minus": 27, "equal": 24, "bracketleft": 33, "bracketright": 30,
-    "backslash": 42, "semicolon": 41, "quote": 39, "comma": 43,
-    "period": 47, "slash": 44, "grave": 50,
-}
-_KEYCODES.update({
-    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7,
-    "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16,
-    "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23,
-    "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30,
-    "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
-    "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
-    "m": 46, ".": 47, "`": 50,
-})
-
-_MODS = {"cmd": "command", "command": "command", "shift": "shift",
-         "opt": "option", "option": "option", "alt": "option",
-         "ctrl": "control", "control": "control"}
-
 _FLAG_NAMES = {"command": "kCGEventFlagMaskCommand",
                "shift": "kCGEventFlagMaskShift",
                "option": "kCGEventFlagMaskOption",
@@ -330,7 +303,7 @@ _FLAG_NAMES = {"command": "kCGEventFlagMaskCommand",
 
 def _press_key(name: str, flags: int) -> bool:
     q = _q()
-    keycode = _KEYCODES.get(name.lower())
+    keycode = KEYCODES.get(name.lower())
     if keycode is None:
         return False
     src = _source()
@@ -353,19 +326,14 @@ def _press_key(name: str, flags: int) -> bool:
 
 def _do_key(combo: str) -> tuple[bool, str]:
     q = _q()
-    tokens = [t for t in re.split(r"[+\-\s]+", combo.lower()) if t]
+    parsed = parse_key_combo(combo)
+    if not combo_is_valid(parsed):
+        return False, f"invalid key combo: {combo}"
     flags = 0
-    keys = []
-    for tok in tokens:
-        if tok in _MODS:
-            flags |= getattr(q, _FLAG_NAMES[_MODS[tok]])
-        else:
-            keys.append(tok)
-    if not keys:
-        return False, f"no key in combo: {combo!r}"
-    for name in keys:
-        if not _press_key(name, flags):
-            return False, f"unknown key: {name!r}"
+    for mod in sorted(parsed.modifiers):
+        flags |= getattr(q, _FLAG_NAMES[mod])
+    if not _press_key(parsed.key, flags):
+        return False, f"unknown key: {parsed.key!r}"
     return True, f"key {combo}"
 
 

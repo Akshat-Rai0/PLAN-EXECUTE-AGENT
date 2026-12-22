@@ -116,6 +116,53 @@ def test_classify_risky_keys():
 
 
 @pytest.mark.parametrize("line", [
+    "key command+q", "key control+cmd+q", "key command+delete",
+    "key option+cmd+esc", "key cmd+shift+q", "key ctrl+alt+delete",
+])
+def test_key_aliases_and_chords_are_risky(line):
+    assert safety.classify(safety.parse_command(line)) is \
+        safety.Risk.NEEDS_APPROVAL
+
+
+@pytest.mark.parametrize("line", [
+    "key cmd+k+q", "key cmd", "key cmd+shift", "key cmd+", "key unknownkey",
+])
+def test_malformed_key_combos_are_blocked(line):
+    assert safety.classify(safety.parse_command(line)) is safety.Risk.BLOCKED
+
+
+def test_key_aliases_share_layout_and_global_rules():
+    assert safety.is_global_shortcut(safety.parse_command("key command+option+space"))
+    assert safety.is_global_shortcut(safety.parse_command("key command+tab"))
+    assert not safety.is_global_shortcut(safety.parse_command("key control+cmd+q"))
+    assert safety.is_layout_changing(safety.parse_command("key option+cmd+esc"))
+    assert safety.is_layout_changing(safety.parse_command("key enter"))
+    assert not safety.is_layout_changing(safety.parse_command("key cmd+-"))
+
+
+def test_do_key_uses_shared_parser_and_preserves_cmd_minus(monkeypatch):
+    from src.desktop import act
+
+    q = type("Q", (), {
+        "kCGEventFlagMaskCommand": 1 << 20,
+        "kCGEventFlagMaskShift": 1 << 17,
+        "kCGEventFlagMaskOption": 1 << 19,
+        "kCGEventFlagMaskControl": 1 << 18,
+    })()
+    pressed = []
+    monkeypatch.setattr(act, "_q", lambda: q)
+    monkeypatch.setattr(act, "_press_key",
+                        lambda name, flags: pressed.append((name, flags)) or True)
+
+    assert act._do_key("command+-") == (True, "key command+-")
+    assert pressed == [("-", q.kCGEventFlagMaskCommand)]
+
+    pressed.clear()
+    assert act._do_key("cmd+k+q") == (False, "invalid key combo: cmd+k+q")
+    assert pressed == []
+
+
+@pytest.mark.parametrize("line", [
     "key cmd+space", "key cmd+option+space", "key cmd+tab",
     "key cmd+shift+tab", "key command+opt+space",
 ])
