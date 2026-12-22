@@ -286,6 +286,93 @@ def focused_element_info(pid: int | None = None) -> dict | None:
     }
 
 
+def _describe_hit(el, pid: int | None) -> AXElement:
+    title = ""
+    for attr in ("AXTitle", "AXDescription", "AXValue"):
+        t = _ax_str(el, attr)
+        if t:
+            title = t[:60]
+            break
+    x, y, w, h = _geometry(el)
+    return AXElement(
+        index=-1, role=_ax_str(el, "AXRole") or "AXUnknown",
+        title=title, x=x, y=y, w=w, h=h, actions=[],
+        pid=pid if isinstance(pid, int) else None,
+        subrole=_ax_str(el, "AXSubrole"), ref=el,
+    )
+
+
+def _copy_element_at_position(system_wide, x: float, y: float):
+    try:
+        err, el = _as().AXUIElementCopyElementAtPosition(
+            system_wide, float(x), float(y), None)
+        if err == _as().kAXErrorSuccess:
+            return el
+    except Exception:
+        pass
+    return None
+
+
+def element_chain(x: float, y: float, depth: int = 4,
+                  pid: int | None = None) -> list[AXElement]:
+    """Elements under a screen point: hit element plus up to `depth` parents.
+
+    Used to screen coordinate clicks/drags/holds before they run. Returns an
+    empty list when AX is unavailable or the hit test fails — callers must
+    treat that as unknown and ask.
+    """
+    if not _trusted():
+        return []
+    try:
+        system_wide = _as().AXUIElementCreateSystemWide()
+    except Exception:
+        return []
+    hit = _copy_element_at_position(system_wide, x, y)
+    if hit is None:
+        return []
+    out = []
+    current = hit
+    for _ in range(depth + 1):
+        if current is None:
+            break
+        out.append(_describe_hit(current, pid))
+        parent, _ = _ax(current, "AXParent")
+        current = parent
+    return out
+
+
+def default_button_info(pid: int | None = None) -> dict | None:
+    """The focused window's AXDefaultButton, for return/space screening."""
+    if not _trusted():
+        return None
+    if pid is None:
+        pid = focus.frontmost_pid()
+        if pid is None:
+            return None
+    app_el = _as().AXUIElementCreateApplication(pid)
+    window, _ = _ax(app_el, "AXFocusedWindow")
+    if window is None:
+        windows, _ = _ax(app_el, "AXWindows")
+        windows = _as_list(windows)
+        window = windows[0] if windows else None
+    if window is None:
+        return None
+    button, _ = _ax(window, "AXDefaultButton")
+    if button is None:
+        return None
+    title = ""
+    for attr in ("AXTitle", "AXDescription", "AXValue"):
+        t = _ax_str(button, attr)
+        if t:
+            title = t[:60]
+            break
+    return {
+        "role": _ax_str(button, "AXRole"),
+        "subrole": _ax_str(button, "AXSubrole"),
+        "title": title,
+    }
+
+
 def press_element(el: AXElement) -> bool:
     """AXPress the element directly. Returns False when the action is
     unsupported or the ref is stale — caller falls back to CGEvent click."""

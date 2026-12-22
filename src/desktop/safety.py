@@ -37,7 +37,7 @@ _RISKY_KEYWORDS = (
     "submit", "post", "publish", "sign out", "logout", "log out", "quit",
     "close window", "close", "transfer", "book", "order", "buy now",
     "place order", "unsubscribe", "revoke", "terminate", "wipe",
-    "format", "empty trash", "erase",
+    "format", "empty trash", "erase", "trash", "move to trash",
 )
 
 
@@ -69,6 +69,8 @@ _RISKY_KEY_FAMILIES = (
     frozenset({"command", "delete"}),
     frozenset({"command", "option", "escape"}),
     frozenset({"control", "option", "delete"}),
+    frozenset({"command", "return"}),
+    frozenset({"command", "shift", "d"}),
 )
 
 # macOS shortcuts intercepted by the system rather than the focused app.
@@ -167,6 +169,34 @@ def _el_texts(el) -> tuple[str, str, str]:
             getattr(el, "subrole", "") or "")
 
 
+_TEXT_ENTRY_ROLES = {"axtextfield", "axtextarea", "axsearchfield", "axcombobox"}
+
+
+def _target_is_risky(el) -> bool:
+    """Risky-word floor for an element an action lands on.
+
+    Text-entry elements are skipped: their title/value is document content,
+    not a button label, so words like "delete" in a draft must not force an
+    approval prompt.
+    """
+    title, role, _ = _el_texts(el)
+    if _norm(role) in _TEXT_ENTRY_ROLES:
+        return False
+    for text in (title, role):
+        if _keyword_hit(text):
+            return True
+    return False
+
+
+def _targets_hit(targets) -> bool:
+    if targets is None:
+        return False
+    for el in targets:
+        if _target_is_risky(el):
+            return True
+    return False
+
+
 def _resolve_element_ref(cmd: Command, ax_tree):
     """Resolve a click_el arg with the shared pure element resolver."""
     if not ax_tree or not cmd.args:
@@ -174,8 +204,37 @@ def _resolve_element_ref(cmd: Command, ax_tree):
     return resolve_element(ax_tree, cmd.args[0])
 
 
-def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
+def _element_verb_risk(cmd: Command, ax_tree, targets) -> Risk:
+    """click_el/double_el/right_el share one resolved-target risk check."""
+    if not cmd.args:
+        return Risk.BLOCKED
+    el = targets[0] if targets else _resolve_element_ref(cmd, ax_tree)
+    if el is not None:
+        if _target_is_risky(el):
+            return Risk.NEEDS_APPROVAL
+    elif _keyword_hit(cmd.args[0]):
+        return Risk.NEEDS_APPROVAL
+    return Risk.LOW
+
+
+def _coordinate_target_risk(targets) -> Risk:
+    """Hit-test targets for coordinate/drag/hold/release verbs."""
+    if targets is None:
+        return Risk.LOW
+    if not targets:
+        return Risk.NEEDS_APPROVAL
+    if _targets_hit(targets):
+        return Risk.NEEDS_APPROVAL
+    return Risk.LOW
+
+
+def classify(cmd: Command, ax_tree=None, pid: int | None = None,
+             targets=None) -> Risk:
     """Classify a parsed command's risk.
+
+    `targets` is the list of elements the action will land on, collected by
+    the caller (element verb target, hit-test chain, drag destination,
+    hold/release position, or focus/default button for return/space).
 
     - NEEDS_APPROVAL: click_el whose target (raw ref or resolved AX title/role)
       matches risky keywords; quit/close key combos; secrets-looking text typed
@@ -190,44 +249,17 @@ def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
         return Risk.BLOCKED
     name = cmd.name
 
-    if name == "click_el":
-        if not cmd.args:
-            return Risk.BLOCKED
-        el = _resolve_element_ref(cmd, ax_tree)
-        if el is not None:
-            # Resolved target: judge the real element's title/role/subrole.
-            for text in _el_texts(el):
-                if _keyword_hit(text):
-                    return Risk.NEEDS_APPROVAL
-        elif _keyword_hit(cmd.args[0]):
-            # Unresolvable ref: the planner's declared target is all we have.
-            return Risk.NEEDS_APPROVAL
-        return Risk.LOW
+    if name in ("click_el", "double_el", "right_el"):
+        return _element_verb_risk(cmd, ax_tree, targets)
 
-    if name == "click_xy":
+    if name in ("click_xy", "double_xy", "right_xy"):
         if len(cmd.args) < 2:
             return Risk.BLOCKED
         try:
             float(cmd.args[0]); float(cmd.args[1])
         except ValueError:
             return Risk.BLOCKED
-        # Blind clicks can't be matched to risky labels; any approval for the
-        # intended target is driven by the planner's EXPECTED line / click_el.
-        return Risk.LOW
-
-    if name in ("double_el", "right_el"):
-        if not cmd.args:
-            return Risk.BLOCKED
-        return Risk.LOW
-
-    if name in ("double_xy", "right_xy"):
-        if len(cmd.args) < 2:
-            return Risk.BLOCKED
-        try:
-            float(cmd.args[0]); float(cmd.args[1])
-        except ValueError:
-            return Risk.BLOCKED
-        return Risk.LOW
+        return _coordinate_target_risk(targets)
 
     if name == "drag":
         if len(cmd.args) < 4:
@@ -237,12 +269,12 @@ def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
                 float(a)
         except ValueError:
             return Risk.BLOCKED
-        return Risk.LOW
+        return _coordinate_target_risk(targets)
 
     if name in ("hold", "release"):
         if not cmd.args or cmd.args[0].lower() != "mouse":
             return Risk.BLOCKED
-        return Risk.LOW
+        return _coordinate_target_risk(targets)
 
     if name == "type":
         if not cmd.args:
@@ -280,6 +312,11 @@ def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
         if combo.key == "return" and host.is_terminal_name(
                 _terminal_target_name(pid)):
             return Risk.NEEDS_APPROVAL
+        if (combo.key in ("return", "space")
+                and "command" not in combo.modifiers
+                and targets is not None):
+            if not targets or _targets_hit(targets):
+                return Risk.NEEDS_APPROVAL
         return Risk.LOW
 
     if name == "scroll":

@@ -396,6 +396,79 @@ def test_safety_and_executor_share_element_resolver():
     assert via_safety is via_shared is tree[1]
 
 
+def test_coordinate_click_uses_hit_test_targets():
+    from src.desktop import safety
+
+    risky = [_el(0, "AXButton", "Delete account")]
+    safe = [_el(0, "AXButton", "OK")]
+    cmd = safety.parse_command("click_xy 10 20")
+    assert safety.classify(cmd, targets=risky) is safety.Risk.NEEDS_APPROVAL
+    assert safety.classify(cmd, targets=safe) is safety.Risk.LOW
+    assert safety.classify(cmd, targets=[]) is safety.Risk.NEEDS_APPROVAL
+    assert safety.classify(cmd) is safety.Risk.LOW
+
+
+def test_double_and_right_element_uses_resolved_target():
+    from src.desktop import safety
+
+    tree = [_el(0, "AXButton", "Send"), _el(1, "AXButton", "OK")]
+    assert safety.classify(safety.parse_command("double_el 0"),
+                           ax_tree=tree) is safety.Risk.NEEDS_APPROVAL
+    assert safety.classify(safety.parse_command("right_el 1"),
+                           ax_tree=tree) is safety.Risk.LOW
+
+
+def test_return_and_space_check_focus_targets():
+    from src.desktop import safety
+
+    send_btn = [{"role": "AXButton", "title": "Send", "subrole": ""}]
+    text_field = [{"role": "AXTextArea", "title": "delete this later",
+                   "subrole": ""}]
+    assert safety.classify(safety.parse_command("key return"),
+                           targets=send_btn) is safety.Risk.NEEDS_APPROVAL
+    assert safety.classify(safety.parse_command("key space"),
+                           targets=send_btn) is safety.Risk.NEEDS_APPROVAL
+    assert safety.classify(safety.parse_command("key return"),
+                           targets=text_field) is safety.Risk.LOW
+    assert safety.classify(safety.parse_command("key return"),
+                           targets=[]) is safety.Risk.NEEDS_APPROVAL
+
+
+@pytest.mark.parametrize("line", ["key cmd+return", "key cmd+shift+d"])
+def test_send_shortcuts_need_approval(line):
+    from src.desktop import safety
+    assert safety.classify(safety.parse_command(line)) is \
+        safety.Risk.NEEDS_APPROVAL
+
+
+def test_trash_keywords_need_approval():
+    from src.desktop import safety
+    assert safety.classify(safety.parse_command("click_el Trash")) is \
+        safety.Risk.NEEDS_APPROVAL
+    assert safety.classify(safety.parse_command("click_el Move to trash")) is \
+        safety.Risk.NEEDS_APPROVAL
+
+
+def test_brain_collects_targets_for_coordinate_and_focus_keys(monkeypatch):
+    from src.desktop import brain, safety
+
+    hit = [{"role": "AXButton", "title": "OK", "subrole": ""}]
+    monkeypatch.setattr(brain.ax_tree, "element_chain",
+                        lambda x, y, pid=None: hit)
+    monkeypatch.setattr(brain.ax_tree, "focused_element_info",
+                        lambda pid=None: {"role": "AXTextArea", "title": "",
+                                          "subrole": ""})
+    monkeypatch.setattr(brain.ax_tree, "default_button_info",
+                        lambda pid=None: None)
+
+    xy = safety.parse_command("click_xy 10 20")
+    assert brain._targets_for_command(xy, [], False, None) == hit
+
+    ret = safety.parse_command("key return")
+    targets = brain._targets_for_command(ret, [], False, None)
+    assert targets == [{"role": "AXTextArea", "title": "", "subrole": ""}]
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

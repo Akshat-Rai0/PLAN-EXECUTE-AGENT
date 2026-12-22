@@ -86,6 +86,58 @@ def _input_target_is_host(background: bool, target_pid: int | None,
     return host.is_host_pid(_input_target_pid(background, target_pid))
 
 
+def _targets_for_command(cmd: Command, tree: list, background: bool,
+                         target_pid: int | None):
+    """Elements a command will land on, for target-aware risk screening.
+
+    Returns None when the command has no target set (caller falls back to
+    static classification). An empty list means "we looked and found nothing"
+    — classify() treats that as unknown and asks.
+    """
+    name = cmd.name
+    pid = target_pid if background else None
+    if name in ("click_el", "double_el", "right_el"):
+        if not cmd.args:
+            return None
+        el = ax_tree.resolve_element(tree, cmd.args[0])
+        return [el] if el is not None else None
+    if name in ("click_xy", "double_xy", "right_xy"):
+        if len(cmd.args) < 2:
+            return None
+        try:
+            x, y = float(cmd.args[0]), float(cmd.args[1])
+        except ValueError:
+            return None
+        return ax_tree.element_chain(x, y, pid=pid)
+    if name == "drag":
+        if len(cmd.args) < 4:
+            return None
+        try:
+            x2, y2 = float(cmd.args[2]), float(cmd.args[3])
+        except ValueError:
+            return None
+        return ax_tree.element_chain(x2, y2, pid=pid)
+    if name in ("hold", "release"):
+        pos = _cursor_pos()
+        if pos is None:
+            return []
+        return ax_tree.element_chain(pos[0], pos[1], pid=pid)
+    if name == "key":
+        combo = safety._key_combo(cmd)
+        if (combo is None or combo.key not in ("return", "space")
+                or "command" in combo.modifiers):
+            return None
+        targets = []
+        info = ax_tree.focused_element_info(pid=pid)
+        if info is not None:
+            targets.append(info)
+        button = ax_tree.default_button_info(pid=pid)
+        if button is not None:
+            targets.append(button)
+        return targets
+    return None
+
+
 def _resume_after_prompt(monitor: InputMonitor, act: Any, cmd: Command | None,
                          pid: int | None, *, history: list[str], step: int
                          ) -> tuple[bool, Any]:
@@ -511,9 +563,17 @@ def run_task(goal: str, *, dry_run: bool = False,
                         batch_failed = True
                         break  # abort batch → next planner call
 
+                classify_targets = None
+                if act is not None and not dry_run:
+                    try:
+                        classify_targets = _targets_for_command(
+                            cmd, fresh_tree, background, target_pid)
+                    except Exception:  # noqa: BLE001
+                        classify_targets = []
                 risk = safety.classify(
                     cmd, fresh_tree if act is not None else tree,
-                    pid=target_pid if background else None)
+                    pid=target_pid if background else None,
+                    targets=classify_targets)
                 if risk is Risk.BLOCKED:
                     _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
                     _log(f"step {step} blocked: {cmd.raw}")
@@ -542,13 +602,26 @@ def run_task(goal: str, *, dry_run: bool = False,
                         break
                     if resumed_tree is not None:
                         fresh_tree = resumed_tree
+                    post_targets = None
+                    try:
+                        post_targets = _targets_for_command(
+                            cmd, fresh_tree, background, target_pid)
+                    except Exception:  # noqa: BLE001
+                        post_targets = []
                     risk = safety.classify(
                         cmd, fresh_tree,
-                        pid=target_pid if background else prompt_pid)
+                        pid=target_pid if background else prompt_pid,
+                        targets=post_targets)
                     if risk is Risk.BLOCKED:
                         _hist(history, f"step{step} {cmd.raw} → BLOCKED by safety")
                         _log(f"step {step} blocked after refocus: {cmd.raw}")
                         continue
+                    if risk is Risk.NEEDS_APPROVAL and post_targets == []:
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "target unknown after refocus")
+                        _log(f"step {step} refused unknown target: {cmd.raw}")
+                        batch_failed = True
+                        break
 
                 # Only commands that will actually run consume batch slots —
                 # BLOCKED/denied commands are skipped above without counting.
