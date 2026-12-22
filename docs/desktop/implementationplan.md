@@ -21,14 +21,15 @@ Run on this Mac with dummy provider keys:
 ```bash
 ANTHROPIC_API_KEY=mock GROQ_API_KEY=mock OPENROUTER_API_KEY=mock TAVILY_API_KEY=mock \
   .venv/bin/python -m pytest tests/test_desktop.py -q
-# 69 passed, 1 skipped
+# 153 passed, 1 skipped
 
 ANTHROPIC_API_KEY=mock GROQ_API_KEY=mock OPENROUTER_API_KEY=mock TAVILY_API_KEY=mock \
   .venv/bin/python -m pytest -m "not live" -q
-# 325 passed, 2 skipped, 9 deselected
+# 409 passed, 2 skipped, 9 deselected
 ```
 
-The desktop count differs from the review note (`68 passed, 2 skipped`) because this Mac runs the macOS AX smoke/e2e tests instead of skipping them; the only skip was `TextEdit is not running`.
+Counts grew from the Phase 0 baseline (69/325) as the P1–P4 fixes and the
+eval-harness metrics work added regression and adversarial suite tests.
 
 ## Phase 0 findings already reproduced
 
