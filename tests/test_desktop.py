@@ -856,6 +856,31 @@ def test_decider_ax_text_uses_same_whole_line_cap():
     assert "element 299" not in text
 
 
+def test_local_decider_returns_no_verdict_for_noul():
+    from src.desktop import decide
+    from src.desktop.decide import Question
+
+    ans = decide._local_decide([Question("done", "noul", "?")])
+    assert ans["done"].probability is None
+
+
+def test_done_verdict_distinguishes_unverified():
+    from src.desktop import brain
+    from src.desktop.decide import Answer
+
+    assert brain._done_verdict(True, None) == "unverified"
+    assert brain._done_verdict(True, Answer(name="done", kind="noul",
+                                          probability=None)) == "unverified"
+    assert brain._done_verdict(True, Answer(name="done", kind="noul",
+                                          probability=0.9)) == "done"
+    assert brain._done_verdict(True, Answer(name="done", kind="noul",
+                                          probability=0.5)) == "rejected"
+    assert brain._done_verdict(False, Answer(name="done", kind="noul",
+                                           probability=0.9)) == "done"
+    assert brain._done_verdict(False, Answer(name="done", kind="noul",
+                                           probability=None)) is None
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

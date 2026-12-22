@@ -347,6 +347,23 @@ def _done_question() -> Question:
                     "Judge from the screenshot and AX elements.")
 
 
+def _done_verdict(done_emitted: bool, done_ans) -> str | None:
+    """Classify the decider's done answer.
+
+    Returns "done" (verified), "unverified" (planner claimed done but there
+    is no real verdict — every provider down), "rejected" (verifier said
+    no), or None (no claim and no confirmation).
+    """
+    prob = getattr(done_ans, "probability", None) if done_ans is not None else None
+    if prob is not None and prob > DONE_THRESHOLD:
+        return "done"
+    if done_emitted and prob is None:
+        return "unverified"
+    if done_emitted:
+        return "rejected"
+    return None
+
+
 def _decider_questions() -> list[Question]:
     return [
         _done_question(),
@@ -864,19 +881,21 @@ def run_task(goal: str, *, dry_run: bool = False,
                 anom_ans = answers.get("anomaly")
                 anom_prob = getattr(anom_ans, "probability", None) or 0.0
 
-                if done_prob > DONE_THRESHOLD:
+                verdict = _done_verdict(done_emitted, done_ans)
+                if verdict == "done":
                     _hist(history, f"step{step} decider confirmed done "
                                   f"(p={done_prob:.2f})")
                     status = "done"
                     break
-                if done_emitted and done_ans is None:
-                    # Planner claimed done but every decider backend failed —
-                    # freefall's "unverified": don't repeat the action blindly.
+                if verdict == "unverified":
+                    # Planner claimed done but every decider backend gave no
+                    # verdict — freefall's "unverified": don't repeat the
+                    # action blindly.
                     _hist(history, f"step{step} done claimed, no decider "
                                   "verdict — unverified")
                     status = "unverified"
                     break
-                if done_emitted:
+                if verdict == "rejected":
                     # Planner claimed done, verifier disagreed — tell it
                     # explicitly so it doesn't emit `done` again blindly
                     # (freefall feeds the same feedback into the next turn).
