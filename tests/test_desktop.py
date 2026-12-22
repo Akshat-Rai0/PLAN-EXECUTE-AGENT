@@ -639,6 +639,41 @@ def test_planner_prompt_states_screenshot_pixel_space():
     assert "screenshot pixels" in prompt.lower()
 
 
+def test_scroll_posts_negated_wheel_deltas(monkeypatch):
+    from src.desktop import act, safety
+
+    posted = []
+
+    class Q:
+        kCGScrollEventUnitLine = 1
+
+        def CGEventCreateScrollWheelEvent(self, src, units, count, w1, w2):
+            return ("scroll", w1, w2)
+
+    monkeypatch.setattr(act, "_q", lambda: Q())
+    monkeypatch.setattr(act, "_source", lambda: "src")
+    monkeypatch.setattr(act, "_post_mouse", lambda ev: posted.append(ev))
+
+    # Command language: positive dy = down, positive dx = right.
+    # CGEvent line units: negative wheel1 = down, negative wheel2 = right.
+    ok, _ = act.execute(safety.parse_command("scroll 3 -4"), [])
+    assert ok is True
+    assert posted == [("scroll", 4, -3)]
+
+    ok, _ = act.execute(safety.parse_command("scroll 0 5"), [])
+    assert ok is True
+    assert posted[-1] == ("scroll", -5, 0)
+
+
+def test_planner_prompt_states_scroll_direction():
+    from src.desktop import planner
+
+    prompt = planner._build_prompt("goal", [], "AX", 1)
+    low = prompt.lower()
+    assert "positive dy" in low and "down" in low
+    assert "positive dx" in low and "right" in low
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

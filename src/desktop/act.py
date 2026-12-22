@@ -541,9 +541,16 @@ def execute(cmd: Command, tree: list) -> tuple[bool, str]:
             if len(cmd.args) < 2:
                 return False, "scroll needs dx dy"
             dx, dy = float(cmd.args[0]), float(cmd.args[1])
+            # Command language: positive dy = down, positive dx = right.
+            # CGEvent line units are inverted: negative wheel1 = down,
+            # negative wheel2 = right — so negate both when posting.
+            wheel_y = -int(round(dy))
+            wheel_x = -int(round(dx))
+            if wheel_y == 0 and wheel_x == 0:
+                return True, "scroll 0 (no-op)"
             q = _q()
             ev = q.CGEventCreateScrollWheelEvent(
-                _source(), q.kCGScrollEventUnitLine, 2, dy, dx)
+                _source(), q.kCGScrollEventUnitLine, 2, wheel_y, wheel_x)
             _post_mouse(ev)
             return True, f"scrolled dx={dx:.0f} dy={dy:.0f}"
 
