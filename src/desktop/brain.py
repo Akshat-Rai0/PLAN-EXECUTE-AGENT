@@ -312,6 +312,11 @@ def _ask_human(prompt: str) -> str:
         return ""
 
 
+def _approval_answer_yes(answer: str) -> bool:
+    """Only an explicit y/yes continues; anything else stops the task."""
+    return answer.strip().lower() in {"y", "yes"}
+
+
 def run_task(goal: str, *, dry_run: bool = False,
              max_steps: int = 25, work_dir: str | None = None,
              background_app: str | None = None) -> dict:
@@ -811,6 +816,11 @@ def run_task(goal: str, *, dry_run: bool = False,
                         _hist(history, f"step{step} needs_user={needs_choice} "
                                       f"→ user said: {ans[:200]}")
                         if needs_choice == "approval":
+                            if not _approval_answer_yes(ans):
+                                _hist(history, f"step{step} approval "
+                                              "declined → needs_user")
+                                status = "needs_user"
+                                break
                             resumed, _ = _resume_after_prompt(
                                 monitor, act, None, prompt_pid,
                                 history=history, step=step)

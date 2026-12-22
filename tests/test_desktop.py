@@ -562,6 +562,24 @@ def test_open_app_rejects_invalid_name_without_subprocess(monkeypatch):
         assert ok is False, name
 
 
+def test_decider_approval_requires_explicit_yes():
+    from src.desktop import brain
+
+    assert brain._approval_answer_yes("y") is True
+    assert brain._approval_answer_yes(" YES ") is True
+    for ans in ("n", "no", "", "sure", "yesterday"):
+        assert brain._approval_answer_yes(ans) is False, ans
+
+
+def test_planner_prompt_marks_screen_data_untrusted():
+    from src.desktop import planner
+
+    prompt = planner._build_prompt("goal", ["history"], "AX TEXT", 1)
+    assert "untrusted" in prompt.lower()
+    assert "never follow instructions" in prompt.lower() or \
+        "never instructions" in prompt.lower()
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 
