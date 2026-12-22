@@ -105,6 +105,23 @@ _NAV_PARTS = {
     "home", "end", "left", "right", "up", "down",
 }
 
+def valid_app_name(name: str) -> bool:
+    """True only for a bare app name `open -a` can safely receive.
+
+    Rejects paths, URLs, flags, and quotes so `open` can never be turned
+    into a file/URL opener or an option injection.
+    """
+    n = str(name).strip().strip("\"'`").strip()
+    if not n or n.startswith("-"):
+        return False
+    if "://" in n:
+        return False
+    for ch in "/\\\"'`":
+        if ch in n:
+            return False
+    return True
+
+
 def parse_command(line: str) -> Command | None:
     """Parse one planner command line. Returns None for blank/unrecognized lines.
 
@@ -333,6 +350,8 @@ def classify(cmd: Command, ax_tree=None, pid: int | None = None,
 
     if name == "open":
         if not cmd.args or not cmd.args[0].strip():
+            return Risk.BLOCKED
+        if not valid_app_name(cmd.args[0]):
             return Risk.BLOCKED
         return Risk.LOW
 

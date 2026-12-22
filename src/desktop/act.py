@@ -17,7 +17,7 @@ from . import focus
 from .elements import (element_candidates, resolve_element,
                        same_element_identity)
 from .keymap import KEYCODES, combo_is_valid, parse_key_combo
-from .safety import Command
+from .safety import Command, valid_app_name
 
 # -- synthetic-event hook ----------------------------------------------------
 # brain.py wires this to input_monitor.note_synthetic so the pause-on-input
@@ -370,12 +370,19 @@ def _coords_sane(x: float, y: float) -> bool:
 
 
 def _open_app(name: str, *, background: bool | None = None) -> tuple[bool, str]:
-    """Launch or focus an app by name via NSWorkspace; activate it.
+    """Launch or focus an app by name via `open -a`; activate it.
+
+    Apps only: names that look like paths, URLs, or flags are refused before
+    any subprocess runs, there is no bare `open NAME` fallback, and activation
+    relies on `open -a` itself (no AppleScript built from the name).
 
     Re-opening the already-frontmost app is a semantic no-op: fail fast so
     the planner replans instead of spamming `open` (observed live: 7
     consecutive `open "TextEdit"` steps)."""
     import subprocess
+    name = str(name).strip().strip("\"'`").strip()
+    if not valid_app_name(name):
+        return False, f"open refused: not an app name: {name!r}"
     background = _TARGET_PID is not None if background is None else background
     try:
         from . import ax_tree
@@ -392,19 +399,7 @@ def _open_app(name: str, *, background: bool | None = None) -> tuple[bool, str]:
     cmd = ["open", "-g", "-a", name] if background else ["open", "-a", name]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     if proc.returncode != 0:
-        # 'open -a' wants the app name without .app; retry bare + bundle path
-        fallback = ["open", "-g", name] if background else ["open", name]
-        proc = subprocess.run(fallback, capture_output=True, text=True, timeout=10)
-        if proc.returncode != 0:
-            return False, f"open failed: {(proc.stderr or proc.stdout).strip()[:120]}"
-    if not background:
-        try:
-            import subprocess as sp
-            sp.run(["osascript", "-e",
-                    f'tell application "{name}" to activate'],
-                   capture_output=True, timeout=5)
-        except Exception:
-            pass
+        return False, f"open failed: {(proc.stderr or proc.stdout).strip()[:120]}"
     return True, f'open "{name}"' + (" in background" if background else "")
 
 

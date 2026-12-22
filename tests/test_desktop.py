@@ -509,6 +509,59 @@ def test_brain_stamps_planning_time_element_expectations():
     assert missing_cmd.expected is False
 
 
+def test_open_rejects_non_app_names():
+    from src.desktop import safety
+
+    for line in ("open /Applications/Safari.app",
+                 "open https://example.com",
+                 "open -someflag",
+                 "open say\"hi\"",
+                 "open C:\\Windows"):
+        assert safety.classify(safety.parse_command(line)) is \
+            safety.Risk.BLOCKED, line
+    assert safety.classify(safety.parse_command("open TextEdit")) is \
+        safety.Risk.LOW
+
+
+def test_open_app_has_no_bare_fallback_or_applescript(monkeypatch):
+    import subprocess
+    from src.desktop import act
+
+    calls = []
+
+    class Proc:
+        returncode = 1
+        stderr = "no such app"
+        stdout = ""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return Proc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ok, msg = act._open_app("NoSuchApp", background=False)
+    assert ok is False
+    # Only `open -a` may be tried — never bare `open NAME`, never osascript.
+    open_calls = [c for c in calls if c and c[0] == "open"]
+    assert open_calls == [["open", "-a", "NoSuchApp"]]
+    assert not any(c and c[0] == "osascript" for c in calls)
+    assert "no such app" in msg
+
+
+def test_open_app_rejects_invalid_name_without_subprocess(monkeypatch):
+    import subprocess
+    from src.desktop import act
+
+    def boom(*a, **k):
+        raise AssertionError("subprocess must not run for invalid names")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    for name in ("/Applications/Safari.app", "https://x.test",
+                 "-flag", "a/b", "a\\b", "say\"hi"):
+        ok, _ = act._open_app(name, background=False)
+        assert ok is False, name
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 
