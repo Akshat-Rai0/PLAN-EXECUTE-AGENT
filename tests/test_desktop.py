@@ -881,6 +881,64 @@ def test_done_verdict_distinguishes_unverified():
                                            probability=None)) is None
 
 
+def test_planner_default_models_match_megaplan():
+    from src.desktop import planner
+
+    assert planner.DEFAULT_MODELS == (
+        "google:gemini-3.5-flash-lite,"
+        "google:gemma-4-31b-it,"
+        "openrouter:nvidia/nemotron-3.5-super-vl:free"
+    )
+    assert "helium" not in planner.DEFAULT_MODELS
+
+
+def _http_error(code: int) -> Exception:
+    import httpx
+    req = httpx.Request("POST", "https://example.test")
+    resp = httpx.Response(code, request=req)
+    return httpx.HTTPStatusError(f"HTTP {code}", request=req, response=resp)
+
+
+def test_plan_next_falls_through_on_404(monkeypatch, tmp_path):
+    import httpx
+    from src.desktop import planner
+
+    monkeypatch.setenv("PLANNER_MODELS", "google:m1,google:m2")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    img = tmp_path / "s.jpg"
+    img.write_bytes(b"\xff\xd8" + b"\x00" * 16)
+
+    calls = []
+
+    def fake_google(model, prompt, img_b64, api_key):
+        calls.append(model)
+        if model == "m1":
+            raise _http_error(404)
+        return "EXPECTED: done\ndone\n"
+
+    monkeypatch.setattr(planner, "_google_call", fake_google)
+    out = planner.plan_next("g", [], "", str(img), 1)
+    assert calls == ["m1", "m2"]
+    assert out.startswith("EXPECTED:")
+
+
+def test_plan_next_still_raises_on_400(monkeypatch, tmp_path):
+    import httpx
+    from src.desktop import planner
+
+    monkeypatch.setenv("PLANNER_MODELS", "google:m1,google:m2")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    img = tmp_path / "s.jpg"
+    img.write_bytes(b"\xff\xd8" + b"\x00" * 16)
+
+    def fake_google(model, prompt, img_b64, api_key):
+        raise _http_error(400)
+
+    monkeypatch.setattr(planner, "_google_call", fake_google)
+    with pytest.raises(httpx.HTTPStatusError):
+        planner.plan_next("g", [], "", str(img), 1)
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

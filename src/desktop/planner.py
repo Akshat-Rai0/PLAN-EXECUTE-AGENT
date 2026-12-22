@@ -25,7 +25,6 @@ class PlannerExhausted(RuntimeError):
 
 
 DEFAULT_MODELS = (
-    "google:gemini-helium,"
     "google:gemini-3.5-flash-lite,"
     "google:gemma-4-31b-it,"
     "openrouter:nvidia/nemotron-3.5-super-vl:free"
@@ -269,11 +268,15 @@ def plan_next(goal: str, history: list[str], ax_text: str,
                 text = _openrouter_call(model, prompt, img_b64, api_key)
         except httpx.HTTPStatusError as e:
             code = e.response.status_code
-            if code != 429 and code < 500:
-                raise  # 4xx (auth/bad request) is a config error — don't mask it
-            errors.append(f"{vendor}:{model}: HTTP {code}")
-            _log(f"{vendor}:{model} failed HTTP {code} → next provider")
-            continue
+            if code in (400, 401, 403):
+                raise  # auth/bad-request is a config error — don't mask it
+            if code == 404 or code == 429 or code >= 500:
+                # 404 = model gone from the provider — try the next one
+                # rather than letting one missing model kill the chain.
+                errors.append(f"{vendor}:{model}: HTTP {code}")
+                _log(f"{vendor}:{model} failed HTTP {code} → next provider")
+                continue
+            raise  # any other 4xx is unexpected — surface it
         except (httpx.TimeoutException, httpx.TransportError, ValueError) as e:
             errors.append(f"{vendor}:{model}: {type(e).__name__}: {e}")
             _log(f"{vendor}:{model} failed ({type(e).__name__}: {e}) → next provider")
