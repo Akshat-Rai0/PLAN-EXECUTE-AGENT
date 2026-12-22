@@ -108,7 +108,13 @@ See `mac_smoke_test.md`. It starts with `--doctor`, then `--dry-run`, then a thr
 
 ## Deliverable shape
 
-- Branch: `fix/desktop-safety-parity`.
-- One commit per task ID (`P1-1`, `P1-2`, ...).
-- Open a PR; do not merge.
+- Branch: `fix/desktop-safety-parity` — **merged to `main`** (PR #8 plus follow-up commits; branch deleted).
 - Final report must include the reproduction/fix/test/Mac-check table, traces for Phase 1/2 bugs, and everything not verified.
+
+## Status
+
+All phases complete: P1-1 through P4-5 implemented, plus post-merge fixes for
+instant-path refocus ordering (`bf2c1e9`) and multi-Space/Chromium hit-test
+ownership (`9016348`). Test counts: 153 desktop / 409 total. Eval suite:
+9 cases, 4 adversarial safety cases, metrics reporting. Remaining work is
+live-hardware verification only — see `mac_smoke_test.md`.

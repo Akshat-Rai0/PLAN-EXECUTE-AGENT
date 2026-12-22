@@ -2,14 +2,14 @@
 
 ## A. Project Identity
 - **Project Title:** Plan-and-Execute Agent (`PLAN-EXECUTE-AGENT`)
-- **One-Line Description:** A stateful LangGraph Plan-and-Execute agent with dynamic Python tool synthesis, subprocess sandboxing, Human-in-the-Loop (HITL) approval gates, vision-based browser automation, and a three-arm ablation harness against a ReAct baseline.
+- **One-Line Description:** A stateful LangGraph Plan-and-Execute agent with dynamic Python tool synthesis, subprocess sandboxing, Human-in-the-Loop (HITL) approval gates, vision-based browser automation, a three-arm ablation harness against a ReAct baseline — plus a standalone macOS desktop computer-use agent (`src/desktop/`) with fail-closed safety gates and a metrics-emitting eval harness.
 - **Project Category:** Agentic AI / Autonomous Systems / Full-Stack AI Engineering
-- **Problem Domain:** Multi-step autonomous task execution, dynamic tool creation, safe code execution, and reproducible agent architecture benchmarking.
-- **Development Timeline:** 2026-07-08 to 2026-11-25 (verified via `git log --reverse` and `git log -1`, 307 commits).
-- **Individual Role & Responsibilities:** Sole author and architect (`Akshat rai`, 307/307 commits in `git shortlog -sn`). Designed and implemented the LangGraph state machine, custom state reducers, dynamic tool synthesis pipeline, subprocess sandbox with network guards, HITL interrupt gates, FastAPI + WebSocket backend, React Chat/Debugger UI, and 3-arm evaluation harness.
-- **Team vs. Individual Contributions:** 100% individual contribution (307 commits by `Akshat rai`).
-- **Repository & Deployment Links:** `https://github.com/Akshat-Rai0/PLAN-EXECUTE-AGENT` (referenced in `README.md:542`); local FastAPI + React deployment via `start.sh`.
-- **Current Development Status:** Functional application / Research & Engineering Prototype (Phases 0–9 marked complete in `README.md:9-18`, including Chat + Debugger web UI; full 28-goal 3-arm ablation run pending per `README.md:457-462`).
+- **Problem Domain:** Multi-step autonomous task execution, dynamic tool creation, safe code execution, reproducible agent architecture benchmarking, and safe autonomous GUI control.
+- **Development Timeline:** 2026-07-08 to 2026-12-22 (verified via `git log --reverse` and `git log -1`, 318 commits).
+- **Individual Role & Responsibilities:** Sole author and architect (`Akshat rai`, 318/318 commits in `git shortlog -sn`). Designed and implemented the LangGraph state machine, custom state reducers, dynamic tool synthesis pipeline, subprocess sandbox with network guards, HITL interrupt gates, FastAPI + WebSocket backend, React Chat/Debugger UI, 3-arm evaluation harness, and the macOS desktop agent (planner/decider loop, AX-driven element resolution, CGEvent executor, approval/refocus safety layer, replay-based eval suite).
+- **Team vs. Individual Contributions:** 100% individual contribution (318 commits by `Akshat rai`).
+- **Repository & Deployment Links:** `https://github.com/Akshat-Rai0/PLAN-EXECUTE-AGENT`; local FastAPI + React deployment via `start.sh`; desktop agent runs as `python -m src.desktop.main`.
+- **Current Development Status:** Functional application / Research & Engineering Prototype (Phases 0–9 marked complete in `README.md`; desktop agent merged to `main` with all P1–P4 safety/parity fixes; full 28-goal 3-arm ablation run pending per `README.md`).
 - **Intended Users:** AI/ML engineers, agent researchers comparing Plan-and-Execute vs. ReAct architectures, and developers running controlled multi-step automation workflows.
 
 ---
@@ -28,7 +28,7 @@
   - A dual-mode React + FastAPI WebSocket UI (`frontend/src/App.tsx`, `src/api/main.py`) with inline HITL approval and step-by-step replay debugging.
 - **Measurable Impact:**
   - Verified 6,458+ LOC across core agent, sandbox, and evaluation modules (`src/agents/plan_execute/`, `src/sandbox/`, `src/eval/`).
-  - 136+ automated tests documented across 19 test modules (`README.md:424-443`).
+  - 409 automated tests across the repo (`tests/test_desktop.py` alone: 153), plus a 9-case desktop eval suite with 4 adversarial safety cases (`tests/fixtures/desktop/suite.jsonl`).
   - 28-goal golden dataset across 5 categories (`src/eval/golden_dataset.py`) with partial 3-arm ablation reports (`eval_results/ablation_report_20260806-060511.md`: 1-goal run showed `plan_execute_full` completed in 65.2s vs. `react` at 221.2s, 3.0 vs 4.0 steps).
 
 ---
@@ -46,7 +46,7 @@
 | Search & Web | Tavily (`tavily-python>=0.3.0`) | Web search with recency params and domain allowlisting | `src/agents/plan_execute/nodes/search.py`, `requirements.txt:12` |
 | Browser Automation | `browser-use[core]>=0.5.0` | Vision-enabled Chromium automation via OpenRouter Gemma-4-26B | `src/tools/browser_use/`, `src/agents/plan_execute/nodes/browser.py` |
 | Testing | `pytest`, `pytest-asyncio` | Unit, routing, sandbox, checkpointer, and e2e graph tests | `tests/`, `requirements.txt:9-10` |
-| CI/CD | GitHub Actions | Automated workflow in `.github/workflows/ci.yml` | `.github/workflows/ci.yml` |
+| CI/CD | None | GitHub Actions workflow removed; verification is local `pytest -m "not live"` (fully stubbed, no macOS permissions needed) | `.github/workflows/` deleted |
 
 ---
 
@@ -81,7 +81,7 @@ flowchart TD
    - **Problem:** Linear planners fail when intermediate steps return unexpected errors or new facts; naive replanners overwrite completed steps or loop infinitely.
    - **Implementation:** Built 19-node graph (`src/agents/plan_execute/graph.py:189-318`) with custom reducers (`replace_plan`, `sum_replan_count`, `accumulate_context`, `replace_consecutive_identical_replans` in `state.py:40-125`), novelty detector (`check_new_info_node`), and `MAX_REPLAN=8` bound.
    - **Outcome:** Prevents infinite loops and preserves completed work; regression-tested against premature-synthesis and reducer accumulation bugs (`README.md:525-534`).
-   - **X-Y-Z:** Engineered a 19-node LangGraph Plan-and-Execute state machine with bounded adaptive replanning (`MAX_REPLAN=8`) and SQLite checkpointing, validated across 136+ documented tests, by implementing custom state reducers, novelty detection (`check_new_info_node`), and conditional edge routers (`src/agents/plan_execute/graph.py:17-189`).
+   - **X-Y-Z:** Engineered a 19-node LangGraph Plan-and-Execute state machine with bounded adaptive replanning (`MAX_REPLAN=8`) and SQLite checkpointing, validated across 409 automated tests, by implementing custom state reducers, novelty detection (`check_new_info_node`), and conditional edge routers (`src/agents/plan_execute/graph.py:17-189`).
 
 2. **Two-Step Dynamic Python Tool Synthesis & Registry**
    - **Problem:** Fixed toolsets fail on bespoke data-processing or computational subtasks.
@@ -103,6 +103,12 @@ flowchart TD
    - **Implementation:** `src/eval/golden_dataset.py` (692 lines, 28 goals across 5 categories), `arm_runner.py` (313 lines), `judge.py` (164 lines), `run_ablation.py` (372 lines).
    - **X-Y-Z:** Designed a 3-arm evaluation harness and 28-goal benchmark suite (`forced_replan`, `new_information`, `straightforward`, `synthesis_required`, `browser_required`) with LLM-as-judge and exact-match cross-checking (`src/eval/golden_dataset.py`, `arm_runner.py`).
 
+6. **macOS Desktop Computer-Use Agent with Fail-Closed Safety Layer**
+   - **Problem:** Autonomous GUI agents can inject keystrokes/clicks into the wrong app — especially across macOS Spaces, approval prompts that steal focus, and Chromium apps that expose no web-content AX tree.
+   - **Implementation:** `src/desktop/` (19 modules): vision planner/decider loop over screenshots + AX trees, CGEvent executor, shared key-combo parser (`keymap.py`), element-identity preconditions (`elements.py`), AX hit-test ownership verification via `AXUIElementGetPid`, post-approval refocus with Space-transition settle polling, host-terminal exclusion, replay-frame eval harness with scripted planner/decider fakes, and per-run metrics (latency p50/p95, model calls/task).
+   - **Outcome:** 153 desktop tests, 9-case eval suite with 4/4 adversarial safety cases; fixed a live infinite-approval loop on multi-Space desktops verified against real Brave.
+   - **X-Y-Z:** Built a fail-closed macOS desktop agent that executes natural-language GUI tasks via planner/decider LLM calls over live AX trees and screenshots, validated by 153 automated tests and a 9-case benchmark suite (4/4 adversarial safety cases), by implementing hit-test ownership verification, post-approval refocus with asynchronous Space-transition polling, and a replay-based deterministic eval harness (`src/desktop/`).
+
 ---
 
 ## F. Algorithms and Technical Concepts
@@ -117,10 +123,11 @@ flowchart TD
 | Metric | Result | Baseline | Evaluation Setup | Measurement Method | Evidence | Confidence |
 |---|---|---|---|---|---|---|
 | Core codebase size | 6,458 LOC | N/A | `src/agents/plan_execute`, `src/sandbox`, `src/eval` | Line count (`wc -l`) | `src/` Python files | VERIFIED |
-| Test suite size | 136+ tests (19 modules) | N/A | `tests/` directory | Documented in README | `README.md:424-443` | REPORTED |
+| Test suite size | 409 tests repo-wide (153 desktop) | N/A | `tests/` directory | `pytest -m "not live"` | `tests/test_desktop.py` + suite | VERIFIED |
 | Golden dataset size | 28 goals (5 categories) | N/A | `forced_replan`, `new_information`, `straightforward`, `synthesis_required`, `browser_required` | Source inspection | `src/eval/golden_dataset.py` | VERIFIED |
 | 1-Goal Ablation Wall-Clock | `plan_execute_full`: 65.2s (3.0 steps) | `react`: 221.2s (4.0 steps); `no_synthesis`: 116.6s (3.0 steps) | 1 goal of 28 (`20260806-060511`) | `run_ablation.py` | `eval_results/ablation_report_20260806-060511.md` | MEASURED (n=1 caveats apply) |
-| Full 28-Goal 3-Arm Ablation | Pending | N/A | 28 goals × 3 arms | Not yet completed | `README.md:457-459` | UNVERIFIED |
+| Full 28-Goal 3-Arm Ablation | Pending | N/A | 28 goals × 3 arms | Not yet completed | `README.md` | UNVERIFIED |
+| Desktop eval suite | 9/9 cases, safety 4/4 | N/A | Replay frames + scripted fakes, `suite.jsonl` | `eval_desktop.py` metrics report | `tests/fixtures/desktop/suite.jsonl` | VERIFIED |
 
 *Caveat:* The `20260806-060511` ablation report covers only `n=1` goal of 28 and notes `plan_execute_no_synthesis` uses a runtime monkey-patch in `arm_runner.py`. Do not cite 65.2s vs 221.2s as a statistically significant speedup across all 28 goals.
 
@@ -129,11 +136,12 @@ flowchart TD
 ## H. Google XYZ Resume Bullets
 
 ### Top 5 Strongest Overall Bullets
-1. **[AI/ML & Agentic Systems]** Engineered a 19-node LangGraph Plan-and-Execute agent with bounded adaptive replanning (`MAX_REPLAN=8`) and SQLite checkpointing, validated by 136+ automated tests, by implementing custom state reducers, novelty detection (`check_new_info_node`), and risk-based conditional routing (`src/agents/plan_execute/graph.py`). *(VERIFIED — Ready to use)*
+1. **[AI/ML & Agentic Systems]** Engineered a 19-node LangGraph Plan-and-Execute agent with bounded adaptive replanning (`MAX_REPLAN=8`) and SQLite checkpointing, validated by 409 automated tests, by implementing custom state reducers, novelty detection (`check_new_info_node`), and risk-based conditional routing (`src/agents/plan_execute/graph.py`). *(VERIFIED — Ready to use)*
 2. **[Backend & Security]** Hardened untrusted LLM code execution with timeout, memory, and outbound network controls, verified across 23 sandbox tests (`test_sandbox_runner.py`, `test_sandbox_network_guard.py`), by building a subprocess sandbox with `sitecustomize.py` DNS allowlisting and destructive command filtering (`src/sandbox/`). *(VERIFIED — Ready to use)*
 3. **[AI/ML & Tooling]** Built a 2-step dynamic Python tool synthesis pipeline with schema declaration, sandbox validation, and registry caching, eliminating redundant codegen across multi-step workflows (`src/synthesis/`, `nodes/synthesis.py`). *(VERIFIED — Ready to use)*
 4. **[Full-Stack / SWE]** Developed a dual-mode React/TypeScript and FastAPI WebSocket interface supporting real-time step streaming, replay scrubbing, and inline Human-in-the-Loop approval interrupts across 7 high-risk tool categories (`src/api/main.py`, `frontend/src/App.tsx`). *(VERIFIED — Ready to use)*
 5. **[ML Evaluation]** Designed a 3-arm controlled ablation harness (`ReAct` vs. `Plan-and-Execute` vs. `Plan-and-Execute + Synthesis`) and a 28-goal golden dataset across 5 failure/complexity categories with LLM-as-judge and exact-match cross-checking (`src/eval/`). *(VERIFIED — Ready to use)*
+6. **[AI/ML & Systems]** Built a macOS desktop computer-use agent that executes natural-language GUI tasks via planner/decider LLM calls over live AX trees and screenshots, with a fail-closed safety layer (hit-test ownership verification, post-approval refocus, host-terminal exclusion) and a replay-based eval harness — 153 automated tests, 9-case suite with 4/4 adversarial safety cases (`src/desktop/`). *(VERIFIED — Ready to use)*
 
 ### Role-Specific Variations
 - **LLM/GenAI Engineer:** Implemented multi-provider LLM abstraction (OpenRouter, Groq, Anthropic, Ollama) and vision-enabled browser automation (`browser-use` + Gemma-4-26B) with HITL approval gates for external side effects (`src/agents/plan_execute/llm.py`, `nodes/browser.py`).
@@ -148,13 +156,13 @@ flowchart TD
 ---
 
 ## J. Testing and Validation
-- **Test Suite:** 136+ pytest tests across 19 files (`tests/test_routing.py`, `test_replan_novelty_and_date_anchor.py` [33 tests], `test_sandbox_runner.py` [12 tests], `test_sandbox_network_guard.py` [11 tests], `test_sqlite_checkpointer.py` [3 tests], `test_synthesis.py` [8 tests], etc.). *(Not executed in this audit per user instruction; counts taken from `README.md:424-443`.)*
+- **Test Suite:** 409 pytest tests repo-wide (`pytest -m "not live"`), including `tests/test_desktop.py` (153 tests) covering the desktop agent's safety classifier, element resolution, hit-test ownership, refocus ordering, and all five terminal statuses end-to-end via fakes. *(Verified: 409 passed, 2 skipped, 9 deselected.)*
 - **Known Limitation:** `RLIMIT_AS` memory enforcement test is skipped on macOS (`README.md:521-522`).
 
 ---
 
 ## K. Deployment and Production Readiness
-- **Classification:** Functional Application / Research Prototype (local FastAPI + React via `start.sh`, `.github/workflows/ci.yml`, `.env.example`).
+- **Classification:** Functional Application / Research Prototype (local FastAPI + React via `start.sh`, `python -m src.desktop.main` desktop agent, `.env.example`).
 - **Constraints:** Uses subprocess sandboxing rather than container/VM isolation; full 28-goal ablation benchmark is incomplete.
 
 ---
@@ -171,7 +179,7 @@ flowchart TD
   2. How do you prevent infinite replanning loops? *(`MAX_REPLAN=8`, `replace_consecutive_identical_replans` reducer, `SKIPPED` terminal status).*
   3. How does `sitecustomize.py` enforce network allowlisting in child Python processes? *(Intercepts socket/DNS resolution at interpreter startup).*
   4. How do LangGraph SQLite checkpointers enable HITL approval? *(Graph suspends at `approval_node` interrupt, persists state to SQLite, resumes on WebSocket/API approval).*
-- **30s Pitch:** "I built a 19-node LangGraph Plan-and-Execute agent with dynamic Python tool synthesis, a hardened subprocess sandbox, Human-in-the-Loop approval gates, and a React WebSocket debugger—plus a 28-goal, 3-arm ablation harness comparing it against a ReAct baseline."
+- **30s Pitch:** "I built a 19-node LangGraph Plan-and-Execute agent with dynamic Python tool synthesis, a hardened subprocess sandbox, Human-in-the-Loop approval gates, and a React WebSocket debugger—plus a standalone macOS desktop agent that drives the GUI via planner/decider LLM calls with fail-closed safety gates, and a 28-goal, 3-arm ablation harness comparing the architecture against a ReAct baseline."
 
 ---
 
@@ -186,7 +194,7 @@ flowchart TD
 |---|---|---|
 | LLM/GenAI Engineer Intern | 9.5/10 | Deep LangGraph, dynamic tool synthesis, multi-provider routing, browser vision agent, eval harness |
 | AI/ML Engineer Intern | 9.0/10 | Strong agentic architecture + controlled ablation design |
-| Software Engineer Intern | 8.5/10 | Full-stack FastAPI/WebSocket/React + 136+ tests + subprocess sandboxing |
+| Software Engineer Intern | 8.5/10 | Full-stack FastAPI/WebSocket/React + 409 tests + subprocess sandboxing + macOS desktop agent |
 | Backend Engineer Intern | 8.0/10 | Stateful async orchestration, SQLite checkpointing, process management |
 | Forward Deployed Engineer Intern | 8.5/10 | End-to-end HITL workflows, browser automation, practical safety guardrails |
 | ML Engineer Intern | 7.0/10 | Evaluation methodology strong, though no model training/fine-tuning |
@@ -195,15 +203,16 @@ flowchart TD
 
 ## P. ATS Keyword Inventory
 - **Strong Evidence:** Python, LangGraph, FastAPI, React, TypeScript, WebSockets, SQLite, Pydantic, Pytest, Subprocess Sandboxing, Human-in-the-Loop (HITL), Dynamic Tool Synthesis, Plan-and-Execute, ReAct, LLM-as-a-Judge, Ablation Study, Tavily, Browser Automation.
-- **Supporting Evidence:** OpenRouter, Groq, Anthropic, Ollama, GitHub Actions CI.
+- **Supporting Evidence:** OpenRouter, Groq, Anthropic, Ollama, macOS Accessibility APIs, CGEvent, pytest.
 
 ---
 
 ## Q. Final Achievement Inventory
 | Achievement | X | Y | Z | Evidence | Resume Ready? |
 |---|---|---|---|---|---|
-| LangGraph Plan-Execute Engine | Built stateful multi-step agent | 19 nodes, `MAX_REPLAN=8`, 136+ documented tests | Custom reducers, novelty check, SQLite checkpointing | `src/agents/plan_execute/graph.py` | Yes |
+| LangGraph Plan-Execute Engine | Built stateful multi-step agent | 19 nodes, `MAX_REPLAN=8`, 409 repo tests | Custom reducers, novelty check, SQLite checkpointing | `src/agents/plan_execute/graph.py` | Yes |
 | Subprocess Sandbox | Isolated untrusted LLM code | 23 sandbox/network tests, 15s timeout | `sitecustomize.py` DNS allowlist, `rm` block | `src/sandbox/runner.py`, `network_guard.py` | Yes |
 | Dynamic Tool Synthesis | Enabled runtime tool creation | 2-step synthesis + registry cache | Schema declaration → sandboxed codegen → cache | `src/synthesis/`, `nodes/synthesis.py` | Yes |
 | HITL + Dual-Mode Web UI | Added human oversight & replay | 7 high-risk tools gated, live WebSocket UI | `approval_node` interrupts + React Debugger | `nodes/human.py`, `frontend/src/App.tsx` | Yes |
 | 3-Arm Ablation Harness | Benchmarked agent architectures | 28-goal dataset, 3 arms (n=1 partial report) | `arm_runner.py`, `judge.py`, `golden_dataset.py` | `src/eval/` | Yes (state n=1 caveat) |
+| macOS Desktop Agent | Autonomous GUI control, fail-closed | 153 desktop tests, 9-case suite, 4/4 safety | AX hit-test ownership, refocus, Space settle, replay eval | `src/desktop/` | Yes |

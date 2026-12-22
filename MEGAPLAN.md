@@ -1,5 +1,11 @@
 # MEGAPLAN — Freefall Distillation (macOS, text-only)
 
+> **Status: implemented and merged to `main`.** All core-loop and Phase 2
+> features shipped, plus the P1–P4 safety/parity hardening in
+> `docs/desktop/implementationplan.md` and the hit-test ownership work in
+> `docs/desktop/mac_smoke_test.md` §10. This document remains the original
+> spec; `docs/desktop/features.md` tracks current per-feature status.
+
 Distill the core loop of [freefall](https://github.com/walidboulanouar/freefall) —
 voice+screen computer-use agent — into a macOS-only, **text-in/text-out CLI**
 agent living in `src/desktop/`. No voice, no app shell, no cross-platform.

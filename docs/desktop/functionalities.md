@@ -1,64 +1,60 @@
 # Desktop command functionalities
 
-This documents the planner/instant command language. “Current” describes the code at the Phase 0 baseline; “target” is the safety contract to implement.
+This documents the implemented planner/instant command language in `src/desktop/`. All rules below describe current behavior after the P1–P4 safety/parity fixes and the hit-test ownership work.
 
 Common rules:
 
-- One command per line; blank lines and full-line `#` comments are ignored.
+- One command per line; blank lines and full-line `#` comments are ignored. `#` inside arguments is preserved (`type C# is great` types literally).
 - `EXPECTED:` must be the first meaningful planner line.
 - At most five action commands execute per batch.
 - Layout-changing commands end the batch after execution.
 - `BLOCKED` never executes. `NEEDS_APPROVAL` executes only after an explicit `y`/`yes`.
-- Keyboard/pointer input must never target the terminal/app that launched the agent.
+- Keyboard/pointer input must never target the terminal/app that launched the agent; the host app is detected at launch and refused.
+- Coordinate arguments are screenshot pixels; conversion to display points happens once, before hit-testing and execution. Points outside the main display are refused.
 
-| Command | Arguments | Current risk rule | Current precondition | Current failure mode | Target rule |
-|---|---|---|---|---|---|
-| `EXPECTED:` | free text outcome | LOW/control | none | Malformed planner batches are rejected before execution | LOW/control; `#` preserved in text |
-| `click_el` | element index or title ref | LOW unless resolved/raw title has risky keyword | Ref resolves and has nonzero size | Wrong element can be clicked because safety and executor resolve differently; roles can match | Resolved target's role/title/bounds checked; risky target names need approval; ambiguous ref fails |
-| `click_xy` | `x y` | LOW after numeric parse | Numeric/sane bounds only | Screenshot pixels are treated as screen points; blind click is unscreened | Coordinates are screenshot pixels converted to main-display points; AX hit-test target is screened; off-display fails |
-| `double_el` | element index or title ref | LOW always | Ref resolves/nonzero size at execution | Never keyword/floor screened | Same as `click_el`, plus double-click target screening |
-| `double_xy` | `x y` | LOW after numeric parse | Numeric/sane bounds only | Wrong coordinate space; unscreened | Same as `click_xy` |
-| `right_el` | element index or title ref | LOW always | Ref resolves/nonzero size at execution | Context menu/action can hit risky controls unscreened | Same as `click_el`, plus right-click target screening |
-| `right_xy` | `x y` | LOW after numeric parse | Numeric/sane bounds only | Wrong coordinate space; unscreened | Same as `click_xy` |
-| `drag` | `x1 y1 x2 y2` | LOW after numeric parse | Numeric/sane endpoints only | Source and destination are unscreened; wrong coordinate space | Screen both endpoints/destination hit tests; convert coordinates before execution |
-| `hold` | `mouse` only | LOW | none | Held click can later release over a risky element unscreened | Needs approval or target screening because release location determines the action |
-| `release` | `mouse` only | LOW | none | Same as `hold` | Same as `hold`; cleanup release remains best-effort |
-| `type` | free text, may contain spaces | LOW unless focused element is secure | Secure-field check via `focused_element_info` | `#` stripped by parser; post-type check searches `title`, not `AXValue`; instant path lowercases text | Preserve text/case; verify against `AXValue`; secure fields remain BLOCKED; terminal host input refused |
-| `key` | combo such as `cmd+s`, `return`, `cmd+-` | LOW unless canonical exact match is risky; delete-only is BLOCKED | none beyond arg presence | Aliases and multi-key combos bypass risk checks; executor accepts multiple non-modifier keys | One parser normalizes aliases; zero/multiple non-modifier keys BLOCKED; risky/send/global/quit-close combos screened |
-| `scroll` | `dx dy` | LOW after numeric parse | Numeric args only | Positive dy currently posts positive wheel value, which scrolls up | Positive dy means scroll down in command language; negate when posting; document in prompt |
-| `wait` | seconds, 0–300 by classifier; executor caps at 30 | LOW | Numeric, nonnegative, ≤300 | Long waits possible up to classifier cap but executor sleeps max 30s | Keep bounded wait; document effective cap |
-| `open` | app name, may be quoted | LOW if nonempty | none | `open -a` failure falls back to bare `open NAME`; name is interpolated into AppleScript | Apps only; reject `/`, `\`, quotes, `://`, leading `-`; no bare fallback; no script-source injection |
-| `done` | none | LOW/control | none | Planner claim is verified by decider; unreachable-verdict bug remains | `done` only after usable decider verdict; no verdict → `unverified` |
-| `done_batch` | none | LOW/control | none | Ends batch only | Same |
-| `ask_user` | question text | LOW/control | none | Answer is logged but not enforced as approval semantics | Ask with flushed stdin; record answer; non-approval answers end `needs_user` where required |
+| Command | Arguments | Risk rule | Precondition | Failure mode |
+|---|---|---|---|---|
+| `EXPECTED:` | free text outcome | LOW/control | none | Malformed planner batches are rejected before execution |
+| `click_el` | element index, exact title, or unique whole-word title | `NEEDS_APPROVAL` if resolved element title/role matches risky keywords; ambiguous ref fails | Planning-time element identity (role/title/bounds) re-verified against fresh AX state | Wrong/ambiguous element → batch aborts; never falls back to role matching |
+| `click_xy` | `x y` | Hit-test chain screened for risky targets; foreign-owned or unknown target after approval → refused | Coordinates convert inside the main display | Off-display refused; post-approval hit test polls up to 1.5s for the approved app (Space transitions); empty hit allowed only inside the target's AX window frames with verified frontmost (Chromium web content) |
+| `double_el` | element index or title ref | Same as `click_el` | Same element-identity check | Same as `click_el` |
+| `double_xy` | `x y` | Same as `click_xy` | Same | Same as `click_xy` |
+| `right_el` | element index or title ref | Same as `click_el` | Same | Same as `click_el` |
+| `right_xy` | `x y` | Same as `click_xy` | Same | Same as `click_xy` |
+| `drag` | `x1 y1 x2 y2` | Destination hit-test screened like `click_xy` | Numeric endpoints inside display | Same coordinate rules as `click_xy` |
+| `hold` | `mouse` only | Hit-test at hold position screened | Position inside display | Same as `click_xy` |
+| `release` | `mouse` only | Hit-test at release position screened | Position inside display | Same as `click_xy`; cleanup release remains best-effort |
+| `type` | free text, may contain spaces | `BLOCKED` into a focused secure field; `NEEDS_APPROVAL` when the target is the host terminal | Secure-field check via `focused_element_info`; typed text verified against `AXValue` | Secure field never typed; host-terminal input refused; case and `#` preserved |
+| `key` | combo such as `cmd+s`, `return`, `cmd+-` | Risky families (`cmd+q`, `cmd+w`, `cmd+delete`, `cmd+option+esc`, `ctrl+option+delete`, `cmd+return`, `cmd+shift+d`) → `NEEDS_APPROVAL`; bare `delete` → `BLOCKED`; malformed combos → `BLOCKED`; `return`/`space` screened against focused element and default button; `return` into terminal → `NEEDS_APPROVAL` | Combo parses to zero/one non-modifier key | Global shortcuts (`cmd+space`, `cmd+tab`, `cmd+shift+tab`) refused in background mode |
+| `scroll` | `dx dy` | LOW after numeric parse | Numeric args only | Positive `dy` scrolls down, positive `dx` scrolls right (negated when posting CGEvent wheel values) |
+| `wait` | seconds, 0–300 | LOW | Numeric, nonnegative, ≤300 | Executor caps the sleep at 30s |
+| `open` | app name, may be quoted | LOW if valid app name | `valid_app_name` rejects paths, URLs, quotes, leading `-` | No bare `open NAME` fallback; background mode refuses non-target apps; activation does not interpolate the name into script source |
+| `done` | none | LOW/control | none | Requires a usable decider verdict; planner-claimed done with no verdict → `unverified` |
+| `done_batch` | none | LOW/control | none | Ends batch only |
+| `ask_user` | question text | LOW/control | none | Answer recorded; non-approval semantics end `needs_user` where required |
 
-## Key-combo target rules
+## Key-combo rules (`keymap.py`)
 
-The shared parser should normalize:
+One parser normalizes:
 
 - `cmd` / `command`
 - `ctrl` / `control`
 - `opt` / `option` / `alt`
 - `return` / `enter`
 - `esc` / `escape`
-- `delete` / `backspace` / `del` according to the intended macOS key semantics
+- `delete` / `backspace` / `del` per macOS key semantics
 
 Rules:
 
 - Zero non-modifier keys: `BLOCKED`.
 - More than one non-modifier key: `BLOCKED`.
 - `cmd+-` remains valid.
-- Quit/close combos (`cmd+q`, `cmd+w`, chords containing them) need approval.
-- Delete-file combos (`cmd+delete`, `cmd+shift+delete`, `cmd+option+delete`) need approval.
-- Send combos (`cmd+return`, `cmd+shift+d`) need approval.
-- Return/Enter/Space are screened against focused element and window default button.
-- Global shortcuts remain refused in background mode.
+- Quit/close combos need approval (subset match, so `cmd+shift+q`, `ctrl+cmd+q` stay risky).
+- Delete-file combos need approval.
+- Send combos need approval.
+- Return/Enter/Space are screened against the focused element and window default button.
+- Global shortcuts are refused in background mode.
 
-## Instant command additions needed
+## Instant command rules
 
-Foreground instant commands that produce keyboard/pointer input require either:
-
-- `--app NAME` to focus/name the target first, or
-- `--background APP` already active.
-
-Without one of those, refuse with a clear message rather than typing into whatever app is frontmost.
+Foreground instant commands that produce keyboard/pointer input require either `--app NAME` (activates and verifies the target) or `--background APP`. Without one, the command is refused rather than typing into whatever app is frontmost. Instant text preserves case and `#` exactly.

@@ -1,6 +1,6 @@
-# Desktop agent: how the loop should work
+# Desktop agent: how the loop works
 
-This describes the intended macOS text-in/text-out loop in `src/desktop/`. Where the current code is known to differ, `features.md` marks the feature broken; this file is the target behavior.
+This describes the implemented macOS text-in/text-out loop in `src/desktop/` after the P1–P4 safety/parity fixes and the hit-test ownership work. `features.md` tracks per-feature status; `functionalities.md` documents the command language.
 
 ## Startup
 
@@ -39,7 +39,8 @@ Before each action:
 5. Refresh the AX tree and re-check the command precondition. A failed precondition aborts the rest of the batch.
 6. Classify risk with one shared command parser. `BLOCKED` commands never run. `NEEDS_APPROVAL` commands ask the user; only `y`/`yes` approves.
 7. For terminal prompts, flush stdin type-ahead first. Before sending approved keyboard/pointer input, wait for the user to be idle, reactivate the recorded target app, verify it is frontmost, take a fresh AX tree, and re-run the precondition. Any failure refuses the command.
-8. Execute through `act.execute()`.
+8. For coordinate verbs (`click_xy`, `double_xy`, `right_xy`, `drag`, `hold`, `release`), the approval path additionally polls the AX hit test for up to ~1.5s until it reflects the approved app — macOS Space transitions are asynchronous and `lsappinfo` reports frontmost before the switch finishes. The hit test must also verify element ownership (`AXUIElementGetPid`): a chain owned by a different app is refused, never executed. A persistently empty hit is allowed only when the point lies inside the target app's AX window frames and the app is verified frontmost (covers Chromium apps, which expose browser chrome but no web-content AX); otherwise the command is refused.
+9. Execute through `act.execute()`.
 
 After each command:
 
@@ -72,6 +73,8 @@ After each command:
 | Safety returns `BLOCKED` | Skip the command; it never executes. |
 | User denies approval or gives no answer | Skip/refuse the command; fail closed. |
 | Refocus or frontmost verification fails | Refuse the approved input command. |
+| Hit test lands on another app's elements after approval | Refuse — the click would hit the wrong app. |
+| Hit test stays empty after approval and point is outside the target's windows | Refuse — target unknown. |
 | Executor returns failure | Record it, abort the batch, and count it toward consecutive failures. |
 | Decider is unavailable for planner-claimed done | Return `unverified`. |
 | User answers anything other than `y`/`yes` to a required prompt | End as `needs_user` or skip the gated action according to prompt type. |

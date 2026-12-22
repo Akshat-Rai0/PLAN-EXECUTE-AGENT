@@ -190,4 +190,4 @@ Observed live on a multi-display, multi-Space Mac:
 .venv/bin/python -m pytest -m "not live" -q
 ```
 
-Expected: both commands pass on the CI Python versions (3.11–3.13) and on macOS.
+Expected: both commands pass locally (Python 3.11–3.13 compatible; the suite is fully stubbed and needs no macOS permissions).
