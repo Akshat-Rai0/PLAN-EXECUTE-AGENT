@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from . import (ax_tree, capture, decide, focus, input_monitor, notes,
-               planner, safety)
+               planner, safety, terminal)
 from .decide import Question
 from .input_monitor import InputMonitor
 from .planner import PlannerExhausted
@@ -214,8 +214,9 @@ def _decider_questions() -> list[Question]:
 def _ask_human(prompt: str) -> str:
     try:
         print(f"\n[brain] {prompt}", file=sys.stderr)
+        terminal.discard_typeahead()
         return input("you: ")
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt, OSError):
         print(file=sys.stderr)
         return ""
 

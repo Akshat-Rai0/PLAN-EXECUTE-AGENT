@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 
+from . import terminal
 from .keymap import combo_is_valid, parse_key_combo
 
 
@@ -319,8 +320,9 @@ def approval_prompt(cmd: Command) -> bool:
     try:
         print(f"\n[agent] approval required: {cmd.raw}", file=sys.stderr)
         print("[agent] allow this action? [y/N]: ", end="", file=sys.stderr, flush=True)
+        terminal.discard_typeahead()
         answer = input()
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt, OSError):
         print(file=sys.stderr)
         return False
     return answer.strip().lower() in {"y", "yes"}

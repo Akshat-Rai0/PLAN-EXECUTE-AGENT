@@ -295,6 +295,51 @@ def test_resume_after_prompt_fails_closed_without_refocus(monkeypatch):
     assert any("could not refocus" in entry for entry in history)
 
 
+def test_discard_typeahead_flushes_tty(monkeypatch):
+    from src.desktop import terminal
+
+    calls = []
+    stream = type("S", (), {"isatty": lambda self: True, "fileno": lambda self: 0})()
+    monkeypatch.setattr(terminal.termios, "tcflush",
+                        lambda fd, flag: calls.append((fd, flag)))
+    terminal.discard_typeahead(stream)
+    assert calls == [(0, terminal.termios.TCIFLUSH)]
+
+
+def test_discard_typeahead_ignores_non_tty(monkeypatch):
+    from src.desktop import terminal
+
+    stream = type("S", (), {"isatty": lambda self: False})()
+    monkeypatch.setattr(terminal.termios, "tcflush",
+                        lambda fd, flag: (_ for _ in ()).throw(AssertionError()))
+    terminal.discard_typeahead(stream)
+
+
+def test_approval_prompt_treats_flush_failure_as_no(monkeypatch):
+    from src.desktop import safety, terminal
+
+    def boom():
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(terminal, "discard_typeahead", boom)
+    monkeypatch.setattr("builtins.input",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+    cmd = safety.Command(name="key", args=["cmd+q"], raw="key cmd+q")
+    assert safety.approval_prompt(cmd) is False
+
+
+def test_ask_human_treats_flush_failure_as_empty(monkeypatch):
+    from src.desktop import brain, terminal
+
+    def boom():
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(terminal, "discard_typeahead", boom)
+    monkeypatch.setattr("builtins.input",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+    assert brain._ask_human("question?") == ""
+
+
 @pytest.mark.parametrize("line", [
     "key cmd+space", "key cmd+option+space", "key cmd+tab",
     "key cmd+shift+tab", "key command+opt+space",
