@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 
-from . import terminal
+from . import focus, host, terminal
 from .keymap import combo_is_valid, parse_key_combo
 
 
@@ -44,6 +44,16 @@ def _key_combo(cmd: Command):
     if cmd is None or cmd.name != "key" or not cmd.args:
         return None
     return parse_key_combo("+".join(cmd.args))
+
+
+def _terminal_target_name(pid: int | None) -> str | None:
+    try:
+        target = pid if pid is not None else focus.frontmost_pid()
+        if target is None:
+            return None
+        return focus.app_name_for_pid(target)
+    except Exception:
+        return None
 
 
 def _signature_has(signature: frozenset, family: frozenset) -> bool:
@@ -270,6 +280,8 @@ def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
                 return Risk.BLOCKED
         # Secrets-looking text is LOW: typing isn't destructive and no shell
         # is involved; only the target field's role matters (checked above).
+        if host.is_terminal_name(_terminal_target_name(pid)):
+            return Risk.NEEDS_APPROVAL
         return Risk.LOW
 
     if name == "key":
@@ -284,6 +296,9 @@ def classify(cmd: Command, ax_tree=None, pid: int | None = None) -> Risk:
         # delete-only keystrokes destroy text with no undo path → BLOCKED.
         if not combo.modifiers and combo.key == "delete":
             return Risk.BLOCKED
+        if combo.key == "return" and host.is_terminal_name(
+                _terminal_target_name(pid)):
+            return Risk.NEEDS_APPROVAL
         return Risk.LOW
 
     if name == "scroll":

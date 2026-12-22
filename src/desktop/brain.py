@@ -11,7 +11,7 @@ import tempfile
 import time
 from typing import Any
 
-from . import (ax_tree, capture, decide, focus, input_monitor, notes,
+from . import (ax_tree, capture, decide, focus, host, input_monitor, notes,
                planner, safety, terminal)
 from .decide import Question
 from .input_monitor import InputMonitor
@@ -31,6 +31,9 @@ EARLY_DONE_THRESHOLD = 0.8
 _REPEATABLE = {"click_el", "click_xy", "double_el", "double_xy",
                "right_el", "right_xy", "drag", "type", "key", "scroll",
                "open"}
+_INPUT_COMMANDS = {"click_el", "click_xy", "double_el", "double_xy",
+                   "right_el", "right_xy", "drag", "hold", "release",
+                   "type", "key", "scroll"}
 
 
 def _log(msg: str) -> None:
@@ -67,6 +70,20 @@ def _prompt_target_pid(background: bool, target_pid: int | None) -> int | None:
     if background:
         return target_pid
     return focus.frontmost_pid()
+
+
+def _input_target_pid(background: bool,
+                      target_pid: int | None) -> int | None:
+    if background:
+        return target_pid
+    return focus.frontmost_pid()
+
+
+def _input_target_is_host(background: bool, target_pid: int | None,
+                          cmd_name: str) -> bool:
+    if cmd_name not in _INPUT_COMMANDS:
+        return False
+    return host.is_host_pid(_input_target_pid(background, target_pid))
 
 
 def _resume_after_prompt(monitor: InputMonitor, act: Any, cmd: Command | None,
@@ -427,6 +444,21 @@ def run_task(goal: str, *, dry_run: bool = False,
                 if action_count >= MAX_ACTIONS_PER_BATCH:
                     _hist(history, f"step{step} batch cap ({MAX_ACTIONS_PER_BATCH})")
                     break
+
+                if not dry_run and cmd.name in _INPUT_COMMANDS:
+                    dest_pid = _input_target_pid(background, target_pid)
+                    if background:
+                        blocked = dest_pid is not None and host.is_host_pid(dest_pid)
+                    else:
+                        blocked = (host.is_host_pid(dest_pid)
+                                   or (dest_pid is None
+                                       and focus.make_front_app() is not None))
+                    if blocked:
+                        _hist(history, f"step{step} {cmd.raw} → refused: "
+                                      "input target is the host app")
+                        _log(f"step {step} refused host input: {cmd.raw}")
+                        batch_failed = True
+                        break
 
                 if background and safety.is_global_shortcut(cmd):
                     _hist(history, f"step{step} {cmd.raw} → refused: "

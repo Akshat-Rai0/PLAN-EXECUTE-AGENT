@@ -102,17 +102,24 @@ def frontmost_pid(front: FrontApp | None = None) -> int | None:
         return None
 
 
-def frontmost_app_name(front: FrontApp | None = None) -> str | None:
+def app_name_for_pid(pid: int, front: FrontApp | None = None) -> str | None:
     reader = front if front is not None else make_front_app()
     if reader is None:
         return None
+    app_name = getattr(reader, "app_name", None)
+    if not callable(app_name):
+        return None
     try:
-        pid = reader.front_pid()
-        if pid is None:
-            return None
-        return reader.app_name(pid)  # type: ignore[attr-defined]
+        return app_name(pid)
     except Exception:
         return None
+
+
+def frontmost_app_name(front: FrontApp | None = None) -> str | None:
+    pid = frontmost_pid(front)
+    if pid is None:
+        return None
+    return app_name_for_pid(pid, front)
 
 
 def bring_to_front(front: FrontApp, pid: int,

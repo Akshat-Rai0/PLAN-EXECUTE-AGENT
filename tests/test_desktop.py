@@ -340,6 +340,107 @@ def test_ask_human_treats_flush_failure_as_empty(monkeypatch):
     assert brain._ask_human("question?") == ""
 
 
+def _front_app(monkeypatch, name, pid=123):
+    from src.desktop import focus
+    monkeypatch.setattr(focus, "frontmost_pid", lambda: pid)
+    monkeypatch.setattr(focus, "app_name_for_pid", lambda p: name)
+
+
+@pytest.mark.parametrize("line", ["type hello", "key return", "key enter"])
+def test_other_terminal_input_needs_approval(monkeypatch, line):
+    from src.desktop import safety
+    _front_app(monkeypatch, "iTerm2")
+    assert safety.classify(safety.parse_command(line)) is \
+        safety.Risk.NEEDS_APPROVAL
+
+
+def test_non_terminal_type_and_return_stay_low(monkeypatch):
+    from src.desktop import safety
+    _front_app(monkeypatch, "TextEdit")
+    assert safety.classify(safety.parse_command("type hello")) is \
+        safety.Risk.LOW
+    assert safety.classify(safety.parse_command("key return")) is \
+        safety.Risk.LOW
+
+
+def test_host_blocks_input_to_host_pid(monkeypatch):
+    from src.desktop import brain, focus, host
+
+    monkeypatch.setattr(host, "is_host_pid", lambda pid: pid == 123)
+    monkeypatch.setattr(focus, "frontmost_pid", lambda: 123)
+    assert brain._input_target_is_host(False, None, "type") is True
+    assert brain._input_target_is_host(True, 123, "key") is True
+    monkeypatch.setattr(focus, "frontmost_pid", lambda: 456)
+    assert brain._input_target_is_host(False, None, "type") is False
+
+
+def test_instant_input_requires_app_or_background(monkeypatch, capsys):
+    from src.desktop import act, main, safety
+
+    calls = []
+    monkeypatch.setattr(act, "execute",
+                        lambda cmd, tree: calls.append(cmd.raw) or (True, "ok"))
+    monkeypatch.setattr(safety, "approval_prompt", lambda cmd: True)
+    args = type("Args", (), {
+        "goal": "press cmd+w", "dry_run": False, "background": None,
+        "app": None,
+    })()
+    rc = main._run_instant(args.goal, args)
+    assert rc == 1
+    assert calls == []
+    out = capsys.readouterr()
+    assert "--app" in out.err or "--app" in out.out
+
+
+def test_instant_input_with_app_focuses_target_first(monkeypatch):
+    from src.desktop import act, ax_tree, focus, host, main, safety
+
+    calls = []
+    monkeypatch.setattr(ax_tree, "resolve_background_pid",
+                        lambda name, launch: calls.append(("resolve", name)) or 4242)
+    monkeypatch.setattr(act, "_open_app",
+                        lambda name, background=False: calls.append(
+                            ("open", name, background)) or (True, "ok"))
+    monkeypatch.setattr(host, "is_host_pid", lambda pid: False)
+    monkeypatch.setattr(focus, "make_front_app", lambda: object())
+    monkeypatch.setattr(focus, "bring_to_front",
+                        lambda front, pid: calls.append(("front", pid)) or "activate")
+    monkeypatch.setattr(act, "execute",
+                        lambda cmd, tree: calls.append(("exec", cmd.raw)) or (True, "ok"))
+    monkeypatch.setattr(safety, "approval_prompt", lambda cmd: True)
+
+    args = type("Args", (), {
+        "goal": "type hello", "dry_run": False, "background": None,
+        "app": "TextEdit",
+    })()
+    rc = main._run_instant(args.goal, args)
+    assert rc == 0
+    names = [c[0] for c in calls]
+    assert names.index("exec") > names.index("front")
+    assert ("exec", "type hello") in calls
+
+
+def test_instant_input_refuses_host_app(monkeypatch):
+    from src.desktop import act, ax_tree, host, main, safety
+
+    calls = []
+    monkeypatch.setattr(ax_tree, "resolve_background_pid",
+                        lambda name, launch: 4242)
+    monkeypatch.setattr(act, "_open_app", lambda name, background=False: (True, "ok"))
+    monkeypatch.setattr(host, "is_host_pid", lambda pid: pid == 4242)
+    monkeypatch.setattr(act, "execute",
+                        lambda cmd, tree: calls.append(cmd.raw) or (True, "ok"))
+    monkeypatch.setattr(safety, "approval_prompt", lambda cmd: True)
+
+    args = type("Args", (), {
+        "goal": "type hello", "dry_run": False, "background": None,
+        "app": "Devin",
+    })()
+    rc = main._run_instant(args.goal, args)
+    assert rc == 1
+    assert calls == []
+
+
 @pytest.mark.parametrize("line", [
     "key cmd+space", "key cmd+option+space", "key cmd+tab",
     "key cmd+shift+tab", "key command+opt+space",
