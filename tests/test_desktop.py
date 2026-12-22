@@ -707,6 +707,111 @@ def test_planner_prompt_states_scroll_direction():
     assert "positive dx" in low and "right" in low
 
 
+def _fake_ax_elements(monkeypatch):
+    """Install a stubbed AX world: Wrap tokens with eq/hash identity."""
+    from src.desktop import ax_tree
+
+    class Wrap:
+        def __init__(self, token):
+            self.token = token
+
+        def __eq__(self, other):
+            return isinstance(other, Wrap) and other.token == self.token
+
+        def __hash__(self):
+            return hash(self.token)
+
+    attrs = {}
+
+    def set_attrs(el, **kw):
+        attrs[el] = kw
+
+    def fake_ax(element, attr):
+        value = attrs.get(element, {}).get(attr)
+        return (value, 0) if value is not None else (None, -1)
+
+    app = Wrap("app")
+
+    class AS:
+        kAXErrorSuccess = 0
+        kAXValueCGPointType = 1
+        kAXValueCGSizeType = 2
+
+        @staticmethod
+        def AXUIElementCreateApplication(pid):
+            return app
+
+    monkeypatch.setattr(ax_tree, "_trusted", lambda: True)
+    monkeypatch.setattr(ax_tree, "_as", lambda: AS)
+    monkeypatch.setattr(ax_tree, "_ax", fake_ax)
+    monkeypatch.setattr(ax_tree.focus, "frontmost_pid", lambda: 1)
+    return Wrap, attrs, app, set_attrs
+
+
+def test_ax_tree_dedupes_equal_element_wrappers(monkeypatch):
+    from src.desktop import ax_tree
+
+    Wrap, attrs, app, set_attrs = _fake_ax_elements(monkeypatch)
+    win = Wrap("win")
+    # Two distinct Python wrappers for the SAME AX element, as PyObjC can
+    # return from separate attribute reads.
+    set_attrs(win, AXChildren=[Wrap("btn"), Wrap("btn")],
+              AXWindows=None)
+    set_attrs(app, AXFocusedWindow=win, AXWindows=[win])
+    set_attrs(Wrap("btn"), AXRole="AXButton", AXTitle="OK",
+              AXDescription=None, AXValue=None, AXSubrole=None,
+              AXPosition=None, AXSize=None, AXActionNames=None,
+              AXActions=None, AXChildren=None, AXVisibleChildren=None)
+
+    tree = ax_tree.get_ax_tree(pid=1)
+    assert len(tree) == 1
+    assert tree[0].role == "AXButton" and tree[0].title == "OK"
+
+
+def test_ax_tree_falls_back_to_visible_children(monkeypatch):
+    from src.desktop import ax_tree
+
+    Wrap, attrs, app, set_attrs = _fake_ax_elements(monkeypatch)
+    win = Wrap("win")
+    set_attrs(win, AXChildren=None, AXVisibleChildren=[Wrap("btn")])
+    set_attrs(app, AXFocusedWindow=win, AXWindows=[win])
+    set_attrs(Wrap("btn"), AXRole="AXButton", AXTitle="OK",
+              AXDescription=None, AXValue=None, AXSubrole=None,
+              AXPosition=None, AXSize=None, AXActionNames=None,
+              AXActions=None, AXChildren=None, AXVisibleChildren=None)
+
+    tree = ax_tree.get_ax_tree(pid=1)
+    assert len(tree) == 1
+
+
+def test_ax_element_stores_axvalue_separately():
+    from src.desktop.elements import AXElement
+
+    el = AXElement(index=0, role="AXTextArea", title="placeholder",
+                   x=0, y=0, w=1, h=1, value="hello C# world")
+    assert el.title == "placeholder"
+    assert el.value == "hello C# world"
+
+
+def test_type_landed_verifies_axvalue_not_title(monkeypatch):
+    from src.desktop import brain, safety
+    from src.desktop.elements import AXElement
+
+    good = AXElement(index=0, role="AXTextArea", title="placeholder",
+                     x=0, y=0, w=1, h=1, value="hello C# world")
+    bad = AXElement(index=0, role="AXTextArea",
+                    title="C# world in the label", x=0, y=0, w=1, h=1,
+                    value="something else entirely")
+
+    monkeypatch.setattr(brain.ax_tree, "get_ax_tree",
+                        lambda pid=None: [good])
+    assert brain._type_landed(safety.parse_command("type C# world")) is True
+
+    monkeypatch.setattr(brain.ax_tree, "get_ax_tree",
+                        lambda pid=None: [bad])
+    assert brain._type_landed(safety.parse_command("type C# world")) is False
+
+
 def test_host_blocks_input_to_host_pid(monkeypatch):
     from src.desktop import brain, focus, host
 

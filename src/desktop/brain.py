@@ -233,7 +233,10 @@ def _type_landed(cmd: Command, pid: int | None = None) -> bool | None:
     for el in tree:
         if el.role in text_roles:
             saw_field = True
-            if snippet.lower() in (el.title or "").lower():
+            # AXValue holds the actual field content; title is the
+            # placeholder/label. Verify against the value when present.
+            text = getattr(el, "value", "") or getattr(el, "title", "") or ""
+            if snippet.lower() in text.lower():
                 return True
     return False if saw_field else None
 

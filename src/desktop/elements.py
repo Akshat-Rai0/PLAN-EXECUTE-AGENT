@@ -20,6 +20,10 @@ class AXElement:
     actions: list[str] = field(default_factory=list)
     pid: int | None = None
     subrole: str = ""
+    # AXValue kept separate from title: for text fields the title is the
+    # placeholder/label while the value is the actual content — type
+    # verification must check the value, not the title.
+    value: str = ""
     # Raw AXUIElement — only valid while the source app is alive; use
     # immediately (press_element) and never persist across steps.
     ref: Any = None
@@ -149,9 +153,9 @@ def same_element_identity(a: Any, b: Any, tolerance: float = 2.0) -> bool:
 
 def snapshot_hash(tree) -> str:
     rows = sorted(
-        (_get(el, "role"), _get(el, "title"), round(_get(el, "x", 0.0)),
-         round(_get(el, "y", 0.0)), round(_get(el, "w", 0.0)),
-         round(_get(el, "h", 0.0)))
+        (_get(el, "role"), _get(el, "title"), _get(el, "value", ""),
+         round(_get(el, "x", 0.0)), round(_get(el, "y", 0.0)),
+         round(_get(el, "w", 0.0)), round(_get(el, "h", 0.0)))
         for el in tree
     )
     h = hashlib.sha1()

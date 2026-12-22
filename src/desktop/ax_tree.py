@@ -208,29 +208,34 @@ def get_ax_tree(max_nodes: int = 80,
             roots.append(w)
 
     out: list[AXElement] = []
-    seen: set[int] = set()
+    # De-dupe by element equality/hash, not id(): PyObjC can hand back a new
+    # wrapper for the same AXUIElement on each attribute read, so id() both
+    # misses real duplicates and (worse) never matches across reads.
+    seen: set = set()
 
     def walk(el, depth: int) -> None:
         if len(out) >= max_nodes or depth > 40:
             return
         try:
-            eid = id(el)
+            if el in seen:
+                return
+            seen.add(el)
         except Exception:
-            eid = id(object())
-        if eid in seen:
-            return
-        seen.add(eid)
+            pass
 
         role = _ax_str(el, "AXRole")
         actions = _actions(el)
         interactive = role in INTERACTIVE_ROLES or "AXPress" in actions
         if interactive and len(out) < max_nodes:
             title = ""
-            for attr in ("AXTitle", "AXDescription", "AXValue"):
+            for attr in ("AXTitle", "AXDescription"):
                 t = _ax_str(el, attr)
                 if t:
                     title = t
                     break
+            value = _ax_str(el, "AXValue")[:500]
+            if not title:
+                title = value[:60]
             title = title[:60]
             x, y, w, h = _geometry(el)
             out.append(AXElement(
@@ -238,17 +243,21 @@ def get_ax_tree(max_nodes: int = 80,
                 x=x, y=y, w=w, h=h, actions=actions,
                 pid=pid if isinstance(pid, int) else None,
                 subrole=_ax_str(el, "AXSubrole"),
+                value=value,
                 ref=el,
             ))
 
-        children = []
-        for attr in ("AXChildren", "AXVisibleChildren"):
-            kids, _ = _ax(el, attr)
-            children.extend(_as_list(kids))
-        if children:
-            for child in children:
-                if child is not None:
-                    walk(child, depth + 1)
+        # AXChildren is the full child list; AXVisibleChildren is a subset.
+        # Reading both double-counts every element — prefer children and
+        # only fall back when an app exposes nothing else.
+        kids, _ = _ax(el, "AXChildren")
+        children = _as_list(kids)
+        if not children:
+            kids, _ = _ax(el, "AXVisibleChildren")
+            children = _as_list(kids)
+        for child in children:
+            if child is not None:
+                walk(child, depth + 1)
 
     for root in roots:
         if root is not None:
