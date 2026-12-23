@@ -184,7 +184,7 @@
       <div class="stat"><div class="num">19<em>+</em></div><div class="name">LangGraph nodes</div></div>
       <div class="stat"><div class="num">12</div><div class="name">Fixed + dynamic tools</div></div>
       <div class="stat"><div class="num">28</div><div class="name">Golden eval goals</div></div>
-      <div class="stat"><div class="num">136</div><div class="name">Automated tests</div></div>
+      <div class="stat"><div class="num">409</div><div class="name">Automated tests</div></div>
     </div>
   </section>
 
@@ -352,7 +352,7 @@
         <tr><td>LLM</td><td>Provider-agnostic</td><td>OpenRouter (default), Groq, Anthropic, or Ollama</td></tr>
         <tr><td>Sandbox</td><td>Subprocess + rlimits</td><td>Timeout, memory cap, network guard — no containers needed</td></tr>
         <tr><td>Eval</td><td>Golden dataset + LLM judge</td><td>28 goals × 3 arms, per-goal metrics + judge reasoning</td></tr>
-        <tr><td>Tests</td><td>pytest · 136 tests</td><td>Routing, nodes, sandbox, synthesis, novelty, e2e</td></tr>
+        <tr><td>Tests</td><td>pytest · 409 tests</td><td>Routing, nodes, sandbox, synthesis, novelty, e2e + desktop agent suite</td></tr>
       </tbody>
     </table>
   </section>
@@ -381,10 +381,10 @@
         <div class="tag-row"><a class="tag" href="docs/system-wiring.html" style="text-decoration:none;">open →</a></div>
       </div>
       <div class="card">
-        <span class="icon">Reference</span>
-        <h3>Tool definitions</h3>
-        <p>Complete schemas, parameters, and usage guidelines for every tool.</p>
-        <div class="tag-row"><a class="tag" href="docs/TOOL_DEFINITIONS.md" style="text-decoration:none;">open →</a></div>
+        <span class="icon">Desktop</span>
+        <h3>Desktop agent</h3>
+        <p>macOS computer-use agent — planner/decider loop over screenshots, AX trees, and CGEvent input, with fail-closed safety gates.</p>
+        <div class="tag-row"><a class="tag" href="docs/desktop/features.md" style="text-decoration:none;">open →</a></div>
       </div>
     </div>
   </section>

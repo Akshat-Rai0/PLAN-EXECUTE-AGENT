@@ -54,9 +54,9 @@
 </head>
 <body>
   <header class="hero">
-    <div class="eyebrow">Execution evidence · Updated August 2026</div>
+    <div class="eyebrow">Execution evidence · Updated December 2026</div>
     <h1>What the current agent can do</h1>
-    <p>Evidence from five Plan-and-Execute runs, plus one ReAct baseline run. The diagrams show the actual sequence of nodes and tools used for each prompt. Recent enhancements include improved replanning logic, increased MAX_REPLAN capacity, and comprehensive web interface with real-time streaming.</p>
+    <p>Evidence from five Plan-and-Execute runs, plus one ReAct baseline run. The diagrams show the actual sequence of nodes and tools used for each prompt. Recent enhancements include improved replanning logic, increased MAX_REPLAN capacity, and comprehensive web interface with real-time streaming. Since August, a standalone <strong>macOS desktop agent</strong> (<code>src/desktop/</code>) has also shipped: it drives real GUI applications via a planner/decider loop over screenshots, Accessibility trees, and CGEvent input, gated by fail-closed safety checks — covered by 153 dedicated tests and a 9-case eval suite (4/4 adversarial safety cases).</p>
   </header>
 
   <main>
@@ -93,6 +93,7 @@
         <article class="cap"><span class="status implemented">Verified</span><h3>Workspace and file generation</h3><p>For the LLM prompt, it created an isolated workspace and wrote a Markdown explanation to <code>src/what-is-llm.md</code>.</p></article>
         <article class="cap"><span class="status implemented">Verified</span><h3>Final synthesis</h3><p>Each Plan-and-Execute trace ended with a final answer that combined results from the prior completed steps.</p></article>
         <article class="cap"><span class="status implemented">Verified baseline</span><h3>Plain ReAct loop</h3><p>The separate ReAct run answered “what is a LLM?” after two search actions and one final-answer LLM call: 3 LLM calls total.</p></article>
+        <article class="cap"><span class="status implemented">Verified</span><h3>macOS desktop control</h3><p>The desktop agent executes natural-language GUI tasks on a live Mac — planning over screenshots and Accessibility trees, clicking and typing via CGEvent, and asking for approval before risky actions. 153 dedicated tests; eval suite passes 9/9 cases including 4/4 adversarial safety scenarios.</p></article>
       </div>
     </section>
 
@@ -200,7 +201,7 @@ flowchart TD
       </div>
     </section>
 
-    <p class="foot">Evidence sources: the five supplied Plan-and-Execute CLI transcripts and the supplied ReAct transcript. The report distinguishes successful execution from answer quality so the next evaluation pass can target retrieval relevance, source consistency, and factual verification. Updated August 2026 with enhanced replanning logic and web interface capabilities.</p>
+    <p class="foot">Evidence sources: the five supplied Plan-and-Execute CLI transcripts and the supplied ReAct transcript. The report distinguishes successful execution from answer quality so the next evaluation pass can target retrieval relevance, source consistency, and factual verification. Updated December 2026 — enhanced replanning logic, web interface, and the macOS desktop agent.</p>
   </main>
 </body>
 </html>

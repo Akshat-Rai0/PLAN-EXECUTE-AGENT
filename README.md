@@ -31,7 +31,7 @@ ReAct baseline via a controlled three-arm ablation.
 - ⚡ **[Interactive Flow Visualizer](docs/interactive_flow_visualizer.html)** — Full-featured interactive visualizer with scenario simulation, step-by-step state inspection, node registry directory, and state reducer lifecycle.
 - 📐 **[Project Spec](docs/plan-and-execute-agent.html)** — Problem definition, scope, stack, timeline, and risk analysis.
 - 🔌 **[System Wiring](docs/system-wiring.html)** — Step-by-step flows and wire diagrams for every subsystem.
-- 🛠️ **[Tool Definitions](docs/TOOL_DEFINITIONS.md)** — Comprehensive reference for all tool schemas and parameters.
+- 🖥️ **[Desktop Agent Docs](docs/desktop/features.md)** — macOS computer-use agent: features, commands, wiring, smoke test.
 
 ### Agent Flow & State Machine
 
@@ -487,7 +487,6 @@ docs/
   interactive_flow_visualizer.html  ⚡ Standalone interactive HTML node & flow visualizer
   plan-and-execute-agent.html       Architecture & project spec
   system-wiring.html                System wiring and sequence diagrams
-  TOOL_DEFINITIONS.md               Complete tool reference
 tests/                400+ automated pytest test suite
 ```
 
